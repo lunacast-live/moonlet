@@ -43,6 +43,15 @@ Windows에서 프로세스별 CPU·메모리를 보는 개인용 모니터다. �
 - **Moonlet은 숫자만 알려 준다.** 무엇을 먼저 실행할지는 묻는 쪽이 정한다.
 - 컨테이너는 CPU, 메모리, 네트워크, 디스크, 재시작을 본다. 지연 시간과 밀린 메시지 수는 도커가 알려 주지 않으므로 서비스마다 방법을 따로 확인한다.
 
+## 코드
+
+- 실행 파일은 둘이다. `moonlet-recorder`는 로그인할 때 창 없이 시작하는 수집기이고, `moonlet`은 조회 명령과 MCP 서버다. 수집기만 기록 파일에 쓴다.
+- 흐름: `sample.rs`(프로세스) → `role.rs`(무슨 작업인가)·`group.rs`(묶기) → `record.rs`(1분 요약) → `usual.rs`(평소)·`detect.rs`(이상) → `store.rs`(SQLite) → `ask.rs`(답하기).
+- 기록은 `%USERPROFILE%\.moonlet`에 둔다. `%LOCALAPPDATA%`는 스토어 방식 앱에서 실행하면 그 앱만의 사본으로 갈라지므로 쓰지 않는다.
+- CPU는 모두 PC 전체를 100%로 본 값이다. 컨테이너도 같은 기준으로 바꾼다.
+- 시험할 때는 환경 변수 `MOONLET_DIR`로 다른 폴더를 써서 실제 기록을 건드리지 않는다.
+- 확인: `cargo clippy --all-targets`, `cargo test`, `moonlet peek`.
+
 ## 하지 않는 것
 
 - 커널 드라이버, 관리자 권한 서비스, CPU 온도.
