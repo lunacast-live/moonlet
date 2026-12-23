@@ -46,7 +46,7 @@ CPU % = (프로세스 CPU 시간 증가량) / (실제 경과 시간 × 논리 �
 
 - **[문서]** Windows 11 25H2 안내에 따르면 작업 관리자는 모든 화면에서 이 표준 방식을 쓴다. 예전 값은 「CPU Utility」라는 선택 열로 남아 있다. 오래된 Windows에서는 첫 화면의 숫자가 다를 수 있다.
 - **[코드]** `sysinfo`의 `cpu_usage()`는 코어 하나를 100%로 센다. 논리 프로세서 수로 나눠야 한다. `bottom/src/collection/processes/windows.rs`도 이렇게 한다.
-- **[코드]** System Informer와 Argus는 CPU 사이클로도 계산한다(`systeminformer/SystemInformer/procprv.c`, `Argus/crates/argus-core/src/cycles.rs`). 짧게 실행된 작업을 더 잘 잡지만 복잡하다. 첫 버전에는 시간 방식을 권한다.
+- **[코드]** System Informer와 Argus는 CPU 사이클로도 계산한다(`systeminformer/SystemInformer/procprv.c`, `Argus/crates/argus-core/src/process/rates.rs`). 짧게 실행된 작업을 더 잘 잡지만 복잡하다. 첫 버전에는 시간 방식을 권한다.
 - 첫 표본에는 비교할 값이 없다. 0%가 아니라 「값 없음」으로 표시한다.
 
 ### 메모리
