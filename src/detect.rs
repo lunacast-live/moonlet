@@ -181,6 +181,11 @@ impl Detector {
     }
 }
 
+/// 평소보다 눈에 띄게 많이 쓰는 것. 화면이 색을 정할 때 기록과 같은 기준을 쓴다.
+pub fn odd(u: &Usage, b: &Baseline) -> Vec<What> {
+    readings(u, b).into_iter().filter(|(_, r)| r.over).map(|(w, _)| w).collect()
+}
+
 fn readings(u: &Usage, b: &Baseline) -> Vec<(What, Reading)> {
     // 평소의 몇 배인지와 실제로 큰 차이인지를 함께 본다. 0.1%가 0.5%가 된 것은 이상이 아니다.
     let check = |value: f64, hi: f64, times: f64, least: f64| Reading {
@@ -189,10 +194,8 @@ fn readings(u: &Usage, b: &Baseline) -> Vec<(What, Reading)> {
         calm: value < hi * 1.1 + least / 4.0,
         usual_hi: Some(hi),
     };
-    let mut out = vec![
-        (What::Cpu, check(u.cpu, b.cpu.hi, 1.5, 5.0)),
-        (What::Memory, check(mb(u.mem), b.mem.hi, 1.25, 512.0)),
-    ];
+    let mut out =
+        vec![(What::Cpu, check(u.cpu, b.cpu.hi, 1.5, 5.0)), (What::Memory, check(mb(u.mem), b.mem.hi, 1.25, 512.0))];
     // 서비스 컨테이너의 통신과 디스크가 갑자기 늘면 앱이 잘못 호출한 것일 수 있다.
     if u.key.kind == Kind::Docker {
         out.push((What::Net, check(u.net, b.net.hi, 3.0, 0.5 * MB)));
@@ -204,7 +207,9 @@ fn readings(u: &Usage, b: &Baseline) -> Vec<(What, Reading)> {
 /// 5분씩 여섯 토막의 평균이 매번 늘었는가. (이상, 정상, 처음 값)
 fn growth(h: &[f64]) -> (bool, bool, f64) {
     let means: Vec<f64> = h.chunks(5).map(|c| c.iter().sum::<f64>() / c.len() as f64).collect();
-    let (Some(first), Some(last)) = (means.first(), means.last()) else { return (false, true, 0.0) };
+    let (Some(first), Some(last)) = (means.first(), means.last()) else {
+        return (false, true, 0.0);
+    };
     let rising = means.windows(2).all(|w| w[1] > w[0] + 10.0);
     let grown = h.len() == GROWTH_WINDOW && rising && last - first > 512.0 && *last > first * 1.3;
     // 최근 10분 동안 거의 늘지 않으면 멈춘 것으로 본다.
@@ -290,9 +295,8 @@ mod tests {
     fn 여러_worktree의_같은_1분을_여러_번_세지_않는다() {
         let mut s = Store::init(Connection::open_in_memory().unwrap()).unwrap();
         for i in 0..5 {
-            let items: Vec<_> = (0..20)
-                .map(|n| (Key { place: format!("repo/{n}"), ..key("web Vite") }, Minute::default()))
-                .collect();
+            let items: Vec<_> =
+                (0..20).map(|n| (Key { place: format!("repo/{n}"), ..key("web Vite") }, Minute::default())).collect();
             s.put_minute(now() - 600 + i * 60, &TotalMinute::default(), &items).unwrap();
         }
         assert!(Usual::learn(&s).unwrap().of(&key("web Vite")).is_none());

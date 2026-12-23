@@ -9,7 +9,7 @@ use crate::store::{Baseline, Range, Store, now};
 
 const DAYS: i64 = 7;
 /// 이보다 기록이 짧으면 평소를 모른다고 한다.
-const ENOUGH_MINUTES: usize = 60;
+pub const ENOUGH_MINUTES: usize = 60;
 /// 이상했던 시간은 평소로 배우지 않는다. 다만 며칠째 그대로면 새 평소로 받아들인다.
 const FORGIVE_AFTER_DAYS: i64 = 3;
 
@@ -106,7 +106,7 @@ fn baseline(values: &mut Values, minutes: usize, borrowed: bool) -> Option<Basel
 }
 
 /// 양 끝의 드문 값은 버린다.
-fn range(v: &mut [f32]) -> Range {
+pub fn range(v: &mut [f32]) -> Range {
     v.sort_unstable_by(f32::total_cmp);
     let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize] as f64;
     Range { lo: at(0.05), hi: at(0.98) }

@@ -52,11 +52,22 @@ pub fn role(name: &str, exe: Option<&Path>, args: &[String]) -> Role {
 
 fn node(args: &[String]) -> Role {
     // 값을 따로 받는 옵션은 다음 인자까지 건너뛴다.
-    const WITH_VALUE: [&str; 9] =
-        ["-r", "--require", "--import", "--loader", "--experimental-loader", "-C", "--conditions", "--env-file", "--title"];
+    const WITH_VALUE: [&str; 9] = [
+        "-r",
+        "--require",
+        "--import",
+        "--loader",
+        "--experimental-loader",
+        "-C",
+        "--conditions",
+        "--env-file",
+        "--title",
+    ];
     let mut rest = args.iter().skip(1);
     let script = loop {
-        let Some(a) = rest.next() else { return Role::Task("Node".into()) };
+        let Some(a) = rest.next() else {
+            return Role::Task("Node".into());
+        };
         if WITH_VALUE.contains(&a.as_str()) {
             rest.next();
         } else if a == "-e" || a == "--eval" || a == "-p" {

@@ -7,9 +7,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use anyhow::{Result, bail};
-use windows_sys::Wdk::System::SystemInformation::{
-    NtQuerySystemInformation, SystemProcessInformation,
-};
+use windows_sys::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
 use windows_sys::Win32::Foundation::{FILETIME, STATUS_INFO_LENGTH_MISMATCH};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::GetSystemTimes;
@@ -145,7 +143,9 @@ impl Sampler {
 
         let procs = raws.iter().map(|r| (r.id, (r.cpu_time, r.io_bytes))).collect();
         let current = Previous { at: now, idle, busy_and_idle, procs };
-        let Some(before) = self.previous.replace(current) else { return Ok(None) };
+        let Some(before) = self.previous.replace(current) else {
+            return Ok(None);
+        };
 
         let secs = now.duration_since(before.at).as_secs_f64();
         if !(0.05..=MAX_GAP_SECS).contains(&secs) {
@@ -181,12 +181,7 @@ impl Sampler {
             let mut needed = 0u32;
             // SAFETY: 버퍼의 실제 크기를 함께 넘긴다.
             let status = unsafe {
-                NtQuerySystemInformation(
-                    SystemProcessInformation,
-                    self.buffer.as_mut_ptr().cast(),
-                    bytes,
-                    &mut needed,
-                )
+                NtQuerySystemInformation(SystemProcessInformation, self.buffer.as_mut_ptr().cast(), bytes, &mut needed)
             };
             if status == STATUS_INFO_LENGTH_MISMATCH {
                 // 그 사이 프로세스가 늘 수 있어 여유를 둔다.
@@ -212,9 +207,7 @@ impl Sampler {
                 let start = text.buffer as usize;
                 let name = if start >= base as usize && start + text.length as usize <= end {
                     // SAFETY: 이름이 버퍼 안을 가리키는지 확인했다.
-                    let wide = unsafe {
-                        std::slice::from_raw_parts(text.buffer, text.length as usize / 2)
-                    };
+                    let wide = unsafe { std::slice::from_raw_parts(text.buffer, text.length as usize / 2) };
                     String::from_utf16_lossy(wide)
                 } else {
                     String::from("알 수 없음")

@@ -101,7 +101,9 @@ async fn read(docker: &mut Option<Docker>, before: &mut HashMap<String, Counter>
 
         let options = StatsOptionsBuilder::default().stream(false).one_shot(true).build();
         let mut stream = docker.stats(&id, Some(options));
-        let Ok(Some(Ok(stats))) = timeout(LIMIT, stream.next()).await else { continue };
+        let Ok(Some(Ok(stats))) = timeout(LIMIT, stream.next()).await else {
+            continue;
+        };
         let now = Counter { at: Instant::now(), cpu: cpu(&stats), net: net(&stats), io: io(&stats) };
         if let Some(old) = before.get(&id) {
             let secs = now.at.duration_since(old.at).as_secs_f64().max(0.1);

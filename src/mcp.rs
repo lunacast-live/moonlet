@@ -26,7 +26,9 @@ struct At {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct Name {
-    #[schemars(description = "찾을 이름의 일부. 띄어 쓴 낱말이 모두 들어간 것을 찾는다. 예: `타입 검사`, `web Vite`, `eventhubs`")]
+    #[schemars(
+        description = "찾을 이름의 일부. 띄어 쓴 낱말이 모두 들어간 것을 찾는다. 예: `타입 검사`, `web Vite`, `eventhubs`"
+    )]
     name: String,
 }
 
@@ -93,10 +95,10 @@ impl ServerHandler for Moonlet {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("moonlet", env!("CARGO_PKG_VERSION")))
             .with_instructions(
-            "이 PC의 CPU와 메모리를 worktree, 개발 서버, 도커 컨테이너별로 기록한 것을 조회한다. \
+                "이 PC의 CPU와 메모리를 worktree, 개발 서버, 도커 컨테이너별로 기록한 것을 조회한다. \
              CPU는 PC 전체를 100%로 본 값이고, 메모리는 작업 관리자의 「메모리」와 같다. \
              읽기 전용이라 프로세스를 끄지 못한다. 여기 나온 것을 끄기 전에는 그것을 띄운 사람이나 세션에 확인한다.",
-        )
+            )
     }
 }
 

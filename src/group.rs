@@ -86,18 +86,15 @@ pub struct Grouper {
 
 impl Grouper {
     pub fn group(&mut self, procs: &[Proc]) -> Result<Vec<Usage>> {
+        let keys = self.keys(procs)?;
+        Ok(sum(procs, &keys))
+    }
+
+    /// 프로세스마다 속한 묶음. 순서는 `procs`와 같다.
+    pub fn keys(&mut self, procs: &[Proc]) -> Result<Vec<Key>> {
         self.learn(procs)?;
         let by_pid: HashMap<u32, &Proc> = procs.iter().map(|p| (p.id.pid, p)).collect();
-        let mut out: HashMap<Key, Usage> = HashMap::new();
-        for p in procs {
-            let key = self.key(p, &by_pid);
-            let u = out.entry(key.clone()).or_insert(Usage { key, cpu: 0.0, mem: 0, io: 0.0, net: 0.0, procs: 0 });
-            u.cpu += p.cpu;
-            u.mem += p.mem;
-            u.io += p.io;
-            u.procs += 1;
-        }
-        Ok(out.into_values().collect())
+        Ok(procs.iter().map(|p| self.key(p, &by_pid)).collect())
     }
 
     /// 새로 생긴 프로세스의 명령줄과 작업 폴더만 읽고, 끝난 것은 지운다.
@@ -119,9 +116,8 @@ impl Grouper {
         system.refresh_processes_specifics(ProcessesToUpdate::Some(&pids), true, what);
         for p in fresh {
             let found = system.process(Pid::from_u32(p.id.pid));
-            let args: Vec<String> = found
-                .map(|f| f.cmd().iter().map(|a| a.to_string_lossy().into_owned()).collect())
-                .unwrap_or_default();
+            let args: Vec<String> =
+                found.map(|f| f.cmd().iter().map(|a| a.to_string_lossy().into_owned()).collect()).unwrap_or_default();
             let exe = found.and_then(|f| f.exe());
             let role = role::role(&p.name, exe, &args);
             // 작업 폴더를 못 읽으면 실행한 스크립트의 위치로 짐작한다.
@@ -198,6 +194,19 @@ impl Grouper {
         let place = self.metas.get(&q.id).map(|m| m.place.clone()).unwrap_or_default();
         Key { kind: Kind::Agent, place, name: "클로드 세션".into() }
     }
+}
+
+pub fn sum(procs: &[Proc], keys: &[Key]) -> Vec<Usage> {
+    let mut out: HashMap<&Key, Usage> = HashMap::new();
+    for (p, key) in procs.iter().zip(keys) {
+        let u =
+            out.entry(key).or_insert_with(|| Usage { key: key.clone(), cpu: 0.0, mem: 0, io: 0.0, net: 0.0, procs: 0 });
+        u.cpu += p.cpu;
+        u.mem += p.mem;
+        u.io += p.io;
+        u.procs += 1;
+    }
+    out.into_values().collect()
 }
 
 /// Windows 가운데 따로 봐야 원인을 알 수 있는 것만 나눈다.

@@ -1,6 +1,7 @@
 //! 기록 파일. 수집기 하나만 쓰고, 나머지는 읽기만 한다.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -108,16 +109,8 @@ pub enum What {
 }
 
 impl What {
-    pub const ALL: [What; 8] = [
-        What::Cpu,
-        What::Memory,
-        What::Growing,
-        What::Net,
-        What::Io,
-        What::Restarted,
-        What::PcCpu,
-        What::PcMemory,
-    ];
+    pub const ALL: [What; 8] =
+        [What::Cpu, What::Memory, What::Growing, What::Net, What::Io, What::Restarted, What::PcCpu, What::PcMemory];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -264,15 +257,12 @@ impl Store {
     }
 
     pub fn put_live(&self, live: &Live) -> Result<()> {
-        self.db
-            .prepare_cached("INSERT OR REPLACE INTO live VALUES(1, ?)")?
-            .execute([serde_json::to_string(live)?])?;
+        self.db.prepare_cached("INSERT OR REPLACE INTO live VALUES(1, ?)")?.execute([serde_json::to_string(live)?])?;
         Ok(())
     }
 
     pub fn live(&self) -> Result<Option<Live>> {
-        let json: Option<String> =
-            self.db.query_row("SELECT json FROM live", [], |r| r.get(0)).optional()?;
+        let json: Option<String> = self.db.query_row("SELECT json FROM live", [], |r| r.get(0)).optional()?;
         Ok(json.map(|j| serde_json::from_str(&j)).transpose()?)
     }
 
@@ -374,6 +364,18 @@ impl Store {
         self.db.execute("DELETE FROM away WHERE \"end\" < ?", [t - KEEP_TOTAL_DAYS * day])?;
         self.db.execute("DELETE FROM run WHERE \"end\" < ?", [t - KEEP_TOTAL_DAYS * day])?;
         Ok(())
+    }
+}
+
+/// 창 없이 도는 프로그램의 오류를 파일에 남긴다. 계속 실패해도 파일이 끝없이 커지지 않게 한다.
+pub fn log(file: &str, message: &str) {
+    let Ok(path) = folder().map(|d| d.join(file)) else {
+        return;
+    };
+    let big = std::fs::metadata(&path).is_ok_and(|m| m.len() > 1_000_000);
+    let file = std::fs::OpenOptions::new().create(true).write(true).append(!big).truncate(big).open(path);
+    if let Ok(mut f) = file {
+        let _ = writeln!(f, "{} {message}", jiff::Timestamp::now());
     }
 }
 

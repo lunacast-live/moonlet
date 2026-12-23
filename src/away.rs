@@ -16,7 +16,9 @@ pub struct Away {
 
 impl Away {
     pub fn step(&mut self, store: &Store, t: i64) -> Result<()> {
-        let Some(idle) = idle_secs() else { return Ok(()) };
+        let Some(idle) = idle_secs() else {
+            return Ok(());
+        };
         if !self.open && idle >= AWAY_SECS {
             store.open_away(t - idle)?;
             self.open = true;

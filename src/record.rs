@@ -125,8 +125,7 @@ pub fn run() -> Result<()> {
         // 이상한 동안에는 표본을 더 촘촘히 남긴다.
         if n.is_multiple_of(3) && (detector.busy() || sample.totals.cpu >= 85.0) {
             let odd = detector.odd();
-            let keep: Vec<Usage> =
-                usages.iter().filter(|u| u.cpu >= 2.0 || odd.contains(&u.key)).cloned().collect();
+            let keep: Vec<Usage> = usages.iter().filter(|u| u.cpu >= 2.0 || odd.contains(&u.key)).cloned().collect();
             store.put_detail(t, &keep)?;
         }
 
@@ -161,7 +160,7 @@ pub fn run() -> Result<()> {
 }
 
 /// 컨테이너는 WSL 가상 머신 안에 있으므로 그 몫을 가상 머신에서 뺀다.
-fn merge(usages: &mut Vec<Usage>, containers: &[Usage]) {
+pub fn merge(usages: &mut Vec<Usage>, containers: &[Usage]) {
     let (cpu, mem) = containers.iter().fold((0.0, 0), |(c, m), u| (c + u.cpu, m + u.mem));
     if let Some(vm) = usages.iter_mut().find(|u| u.key.kind == Kind::System && u.key.name == DOCKER_SELF) {
         vm.cpu = (vm.cpu - cpu).max(0.0);
@@ -181,9 +180,9 @@ fn average<'a>(frames: impl Iterator<Item = &'a Frame>) -> (Totals, Vec<Usage>) 
         totals.mem_used += (f.totals.mem_used as f64 / n) as u64;
         totals.mem_total = f.totals.mem_total;
         for u in &f.usages {
-            let (sum, count) = items.entry(&u.key).or_insert_with(|| {
-                (Usage { cpu: 0.0, mem: 0, io: 0.0, net: 0.0, procs: 0, key: u.key.clone() }, 0)
-            });
+            let (sum, count) = items
+                .entry(&u.key)
+                .or_insert_with(|| (Usage { cpu: 0.0, mem: 0, io: 0.0, net: 0.0, procs: 0, key: u.key.clone() }, 0));
             sum.cpu += u.cpu / n;
             sum.io += u.io / n;
             sum.net += u.net / n;
@@ -212,8 +211,7 @@ fn track(store: &mut Store, runs: &mut HashMap<Key, Run>, t: i64, usages: &[Usag
         r.cpu_max = r.cpu_max.max(u.cpu);
         r.mem_max = r.mem_max.max(mb(u.mem));
     }
-    let gone: HashSet<Key> =
-        runs.iter().filter(|(_, r)| t - r.seen > GONE_AFTER).map(|(k, _)| k.clone()).collect();
+    let gone: HashSet<Key> = runs.iter().filter(|(_, r)| t - r.seen > GONE_AFTER).map(|(k, _)| k.clone()).collect();
     for k in gone {
         if let Some(r) = runs.remove(&k) {
             store.end_run(r.id, Some(r.seen), r.cpu_sec, r.cpu_max, r.mem_max)?;

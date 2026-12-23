@@ -4,9 +4,8 @@ use std::collections::HashMap;
 
 use anyhow::{Result, bail};
 use windows_sys::Win32::System::Performance::{
-    PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY,
-    PDH_MORE_DATA, PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData,
-    PdhGetFormattedCounterArrayW, PdhOpenQueryW,
+    PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA, PdhAddEnglishCounterW,
+    PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
 };
 
 /// 100에서 자르지 않는다(pdh.h). `windows-sys`에는 이 상수가 없다.
@@ -92,7 +91,9 @@ impl Counters {
     }
 
     fn values(&mut self, counter: Option<PDH_HCOUNTER>) -> Vec<(String, f64)> {
-        let Some(counter) = counter else { return Vec::new() };
+        let Some(counter) = counter else {
+            return Vec::new();
+        };
         let format = PDH_FMT_DOUBLE | PDH_FMT_NOCAP100;
         for _ in 0..3 {
             let mut bytes = (self.buffer.len() * 8) as u32;
@@ -100,8 +101,7 @@ impl Counters {
             let items = self.buffer.as_mut_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>();
             let items = if bytes == 0 { std::ptr::null_mut() } else { items };
             // SAFETY: 버퍼와 그 크기를 함께 넘긴다.
-            let status =
-                unsafe { PdhGetFormattedCounterArrayW(counter, format, &mut bytes, &mut count, items) };
+            let status = unsafe { PdhGetFormattedCounterArrayW(counter, format, &mut bytes, &mut count, items) };
             if status == PDH_MORE_DATA {
                 self.buffer.resize(bytes as usize / 8 + 512, 0);
                 continue;

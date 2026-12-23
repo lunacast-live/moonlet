@@ -14,7 +14,7 @@ use crate::usual::Usual;
 /// 기록이 이보다 늦으면 지금 값이라고 하지 않는다.
 const STALE_SECS: i64 = 60;
 /// 초당 이만큼 읽고 쓰면 함께 알려 준다.
-const BUSY_IO: f64 = 5.0 * 1_048_576.0;
+pub const BUSY_IO: f64 = 5.0 * 1_048_576.0;
 
 pub fn now() -> Result<String> {
     let store = Store::read_only()?;
@@ -105,13 +105,7 @@ pub fn events(hours: f64) -> Result<String> {
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
     )?;
     if let (Some(cpu), Some(ct), Some(mem), Some(mt)) = (cpu, cpu_t, mem, mem_t) {
-        writeln!(
-            out,
-            "\n가장 바빴던 1분: CPU {cpu:.0}%({}), 메모리 {:.1}GB({})",
-            clock(ct),
-            mem / 1024.0,
-            clock(mt)
-        )?;
+        writeln!(out, "\n가장 바빴던 1분: CPU {cpu:.0}%({}), 메모리 {:.1}GB({})", clock(ct), mem / 1024.0, clock(mt))?;
     }
     for (a, b) in store.away(since)? {
         match b {
@@ -156,7 +150,8 @@ pub fn at(when: &str, minutes: i64) -> Result<String> {
         mem / 1024.0,
         size(net)
     )?;
-    for (title, order) in [("CPU를 많이 쓴 것", "2"), ("메모리를 많이 쓴 것", "4"), ("많이 읽고 쓴 것", "5")] {
+    for (title, order) in [("CPU를 많이 쓴 것", "2"), ("메모리를 많이 쓴 것", "4"), ("많이 읽고 쓴 것", "5")]
+    {
         writeln!(out, "\n{title}")?;
         let sql = format!(
             "SELECT item, SUM(cpu) / ?3, MAX(cpu_max), AVG(mem), SUM(io) / ?3, SUM(net) / ?3
@@ -241,8 +236,7 @@ pub fn history(name: &str, hours: f64) -> Result<String> {
             return Ok(format!("여러 개가 맞습니다. 하나를 골라 전체 이름으로 다시 물어보세요.\n{}", names.join("\n")));
         }
     }
-    let (id, key) =
-        found.iter().find(|(_, k)| k.title() == name).or(found.first()).context("찾지 못했습니다")?;
+    let (id, key) = found.iter().find(|(_, k)| k.title() == name).or(found.first()).context("찾지 못했습니다")?;
     let until = store::now();
     let hours = hours.clamp(0.1, 24.0 * 14.0);
     let since = until - (hours * 3600.0) as i64;
@@ -253,7 +247,11 @@ pub fn history(name: &str, hours: f64) -> Result<String> {
          FROM usage WHERE item = ?2 AND t >= ?3 GROUP BY 1 ORDER BY 1",
     )?;
     let mut rows = q.query(params![step, id, since])?;
-    let mut out = format!("{} ({}분 단위)\n시각 | CPU 평균/최고 | 메모리 평균/최고 | 디스크 I/O | 네트워크\n", key.title(), step / 60);
+    let mut out = format!(
+        "{} ({}분 단위)\n시각 | CPU 평균/최고 | 메모리 평균/최고 | 디스크 I/O | 네트워크\n",
+        key.title(),
+        step / 60
+    );
     let mut last: Option<i64> = None;
     while let Some(r) = rows.next()? {
         let t: i64 = r.get(0)?;
@@ -286,7 +284,14 @@ fn list_usage(store: &Store, out: &mut String, sql: &str, a: i64, b: i64, n: i64
     while let Some(r) = rows.next()? {
         let key = key_of(store, r.get(0)?)?;
         let (io, net): (f64, f64) = (r.get(4)?, r.get(5)?);
-        write!(out, "- {}: CPU {:.1}%(최고 {:.0}%), 메모리 {}", key.title(), r.get::<_, f64>(1)?, r.get::<_, f64>(2)?, gb(r.get(3)?))?;
+        write!(
+            out,
+            "- {}: CPU {:.1}%(최고 {:.0}%), 메모리 {}",
+            key.title(),
+            r.get::<_, f64>(1)?,
+            r.get::<_, f64>(2)?,
+            gb(r.get(3)?)
+        )?;
         if key.kind == Kind::Docker {
             write!(out, ", 네트워크 {}/s, 디스크 {}/s", size(net), size(io))?;
         } else if io >= BUSY_IO {
@@ -311,9 +316,9 @@ fn find(store: &Store, name: &str) -> Result<Vec<(i64, Key)>> {
     if words.is_empty() {
         bail!("찾을 이름을 적어 주세요");
     }
-    let mut q = store.db.prepare(
-        "SELECT id, kind, place, name FROM item ORDER BY (SELECT MAX(t) FROM usage WHERE item = id) DESC",
-    )?;
+    let mut q = store
+        .db
+        .prepare("SELECT id, kind, place, name FROM item ORDER BY (SELECT MAX(t) FROM usage WHERE item = id) DESC")?;
     let rows = q.query_map([], |r| {
         let kind: String = r.get(1)?;
         Ok((r.get(0)?, Key { kind: Kind::parse(&kind), place: r.get(2)?, name: r.get(3)? }))
@@ -353,11 +358,16 @@ fn stale(live: &Live, t: i64) -> Option<String> {
 }
 
 fn describe(e: &Event) -> String {
+    let by = e.who.as_ref().map(|w| format!(". 많이 쓴 것: {w}")).unwrap_or_default();
+    format!("[{}] {}{by}", when(e), what(e))
+}
+
+/// 무슨 일이었는가.
+pub fn what(e: &Event) -> String {
     let who = e.item.as_ref().map(Key::title).unwrap_or_default();
     let usual = |f: fn(f64) -> String| e.usual_hi.map(|h| format!("(평소 {} 이하)", f(h))).unwrap_or_default();
-    let pct = |v: f64| if v < 10.0 { format!("{v:.1}%") } else { format!("{v:.0}%") };
     let rate = |v: f64| format!("{}/s", size(v));
-    let what = match e.what {
+    match e.what {
         What::Cpu => format!("{who}: CPU 최고 {}{}", pct(e.peak), usual(pct)),
         What::Memory => format!("{who}: 메모리 최고 {}{}", gb(e.peak), usual(gb)),
         What::Growing => format!("{who}: 메모리가 {}에서 {}로 계속 늘었음", gb(e.first), gb(e.peak)),
@@ -366,14 +376,19 @@ fn describe(e: &Event) -> String {
         What::Restarted => format!("{who}: 컨테이너가 다시 시작됨(누적 {:.0}번)", e.peak),
         What::PcCpu => format!("PC 전체: CPU 최고 {}", pct(e.peak)),
         What::PcMemory => format!("PC 전체: 메모리 최고 {}", pct(e.peak)),
-    };
-    let when = match e.end {
+    }
+}
+
+pub fn when(e: &Event) -> String {
+    match e.end {
         Some(end) if end == e.start => clock(e.start),
         Some(end) => format!("{}~{}", clock(e.start), clock(end)),
         None => format!("{}부터 계속되는 중", clock(e.start)),
-    };
-    let by = e.who.as_ref().map(|w| format!(". 많이 쓴 것: {w}")).unwrap_or_default();
-    format!("[{when}] {what}{by}")
+    }
+}
+
+pub fn pct(v: f64) -> String {
+    if v < 10.0 { format!("{v:.1}%") } else { format!("{v:.0}%") }
 }
 
 fn item(i: &LiveItem) -> String {
@@ -392,13 +407,7 @@ fn item(i: &LiveItem) -> String {
 
 fn range(b: &Baseline) -> String {
     let from = if b.borrowed { ", 다른 worktree의 같은 작업 기준" } else { "" };
-    format!(
-        "CPU {:.1}~{:.1}%, 메모리 {}~{}{from}",
-        b.cpu.lo,
-        b.cpu.hi,
-        gb(b.mem.lo),
-        gb(b.mem.hi)
-    )
+    format!("CPU {:.1}~{:.1}%, 메모리 {}~{}{from}", b.cpu.lo, b.cpu.hi, gb(b.mem.lo), gb(b.mem.hi))
 }
 
 fn median(rows: &[[f64; 5]], i: usize) -> f64 {
@@ -407,15 +416,15 @@ fn median(rows: &[[f64; 5]], i: usize) -> f64 {
     v[v.len() / 2]
 }
 
-fn gb(mb: f64) -> String {
+pub fn gb(mb: f64) -> String {
     if mb < 1000.0 { format!("{mb:.0}MB") } else { format!("{:.1}GB", mb / 1024.0) }
 }
 
-fn size(bytes: f64) -> String {
+pub fn size(bytes: f64) -> String {
     if bytes < 1_048_576.0 { format!("{:.0}KB", bytes / 1024.0) } else { format!("{:.1}MB", bytes / 1_048_576.0) }
 }
 
-fn span(secs: f64) -> String {
+pub fn span(secs: f64) -> String {
     match secs as i64 {
         s @ 0..60 => format!("{s}초"),
         s @ 60..3600 => format!("{}분 {}초", s / 60, s % 60),
@@ -423,8 +432,10 @@ fn span(secs: f64) -> String {
     }
 }
 
-fn clock(t: i64) -> String {
-    let Ok(ts) = Timestamp::from_second(t) else { return "알 수 없는 시각".into() };
+pub fn clock(t: i64) -> String {
+    let Ok(ts) = Timestamp::from_second(t) else {
+        return "알 수 없는 시각".into();
+    };
     let z = ts.to_zoned_datetime(TimeZone::system());
     let today = ZonedDateTime::now().date();
     if z.date() == today { z.strftime("%H:%M").to_string() } else { z.strftime("%m-%d %H:%M").to_string() }
@@ -437,8 +448,7 @@ fn parse_time(s: &str) -> Result<i64> {
     if let Ok(d) = civil::DateTime::strptime("%Y-%m-%d %H:%M", s) {
         return Ok(d.to_zoned_datetime(TimeZone::system())?.timestamp().as_second());
     }
-    let time = civil::Time::strptime("%H:%M", s)
-        .context("시각은 `14:20`이나 `2026-12-24 14:20`처럼 적어 주세요")?;
+    let time = civil::Time::strptime("%H:%M", s).context("시각은 `14:20`이나 `2026-12-24 14:20`처럼 적어 주세요")?;
     let mut z = now.date().to_datetime(time).to_zoned_datetime(TimeZone::system())?;
     if z > now {
         z = z.checked_sub(1.day())?;

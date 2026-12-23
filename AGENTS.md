@@ -45,12 +45,15 @@ Windows에서 프로세스별 CPU·메모리를 보는 개인용 모니터다. �
 
 ## 코드
 
-- 실행 파일은 둘이다. `moonlet-recorder`는 로그인할 때 창 없이 시작하는 수집기이고, `moonlet`은 조회 명령과 MCP 서버다. 수집기만 기록 파일에 쓴다.
+- 실행 파일은 셋이다. `moonlet-recorder`는 로그인할 때 창 없이 시작하는 수집기이고, `moonlet-window`는 화면, `moonlet`은 조회 명령과 MCP 서버다. 수집기만 기록 파일에 쓴다.
 - 흐름: `sample.rs`(프로세스) → `role.rs`(무슨 작업인가)·`group.rs`(묶기) → `record.rs`(1분 요약) → `usual.rs`(평소)·`detect.rs`(이상) → `store.rs`(SQLite) → `ask.rs`(답하기).
+- 화면(`src/bin/moonlet-window/`)은 지금 값을 스스로 2초마다 읽고, 컨테이너와 지난 값은 기록에서 읽는다. 읽는 일은 모두 `feed.rs`의 스레드가 하고, `widget.rs`(접힌 창)와 `panel.rs`(펼친 창)는 넘겨받은 값만 그린다. 설정은 기록 폴더의 `window.json`이다.
+- 테두리 없는 투명 창을 위한 Win32 처리는 `platform.rs`에 모은다. Rigvane(MIT)의 방법을 따랐으므로 `THIRD-PARTY.md`를 함께 둔다.
 - 기록은 `%USERPROFILE%\.moonlet`에 둔다. `%LOCALAPPDATA%`는 스토어 방식 앱에서 실행하면 그 앱만의 사본으로 갈라지므로 쓰지 않는다.
 - CPU는 모두 PC 전체를 100%로 본 값이다. 컨테이너도 같은 기준으로 바꾼다.
 - 시험할 때는 환경 변수 `MOONLET_DIR`로 다른 폴더를 써서 실제 기록을 건드리지 않는다.
-- 확인: `cargo clippy --all-targets`, `cargo test`, `moonlet peek`.
+- 확인: `cargo fmt`, `cargo clippy --all-targets`, `cargo test`, `moonlet peek`.
+- 화면 시험의 `click()`은 누르기와 떼기를 한 프레임에 보내 실제와 다르다. 끌기와 단추가 겹치는 곳은 두 프레임으로 나눠 시험하고, 실제 창에서도 눌러 본다.
 
 ## 하지 않는 것
 
