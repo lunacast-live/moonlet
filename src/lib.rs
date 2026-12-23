@@ -1,6 +1,7 @@
 //! Windows에서 무엇이 CPU와 메모리를 쓰는지 기록하고 보여 준다.
 
 pub mod ask;
+pub mod away;
 pub mod detect;
 pub mod docker;
 pub mod group;

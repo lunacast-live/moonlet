@@ -13,6 +13,8 @@ use crate::usual::Usual;
 
 /// 기록이 이보다 늦으면 지금 값이라고 하지 않는다.
 const STALE_SECS: i64 = 60;
+/// 초당 이만큼 읽고 쓰면 함께 알려 준다.
+const BUSY_IO: f64 = 5.0 * 1_048_576.0;
 
 pub fn now() -> Result<String> {
     let store = Store::read_only()?;
@@ -27,10 +29,11 @@ pub fn now() -> Result<String> {
     writeln!(out, "{} 기준(최근 10초 평균)", clock(live.t))?;
     writeln!(
         out,
-        "CPU {:.0}%, 메모리 {used:.1}/{total:.1}GB({:.0}%), GPU {:.0}%, 디스크 {:.0}%, 네트워크 {}/s",
+        "CPU {:.0}%, 메모리 {used:.1}/{total:.1}GB({:.0}%), GPU {:.0}%, 디스크 {}{:.0}%, 네트워크 {}/s",
         live.cpu,
         used / total * 100.0,
         live.gpu,
+        if live.disk_name.is_empty() { String::new() } else { format!("{} ", live.disk_name) },
         live.disk,
         size(live.net)
     )?;
@@ -58,6 +61,11 @@ pub fn now() -> Result<String> {
     };
     list(&mut out, "CPU를 많이 쓰는 것", live.items.iter().collect(), |i| i.usage.cpu)?;
     list(&mut out, "메모리를 많이 쓰는 것", live.items.iter().collect(), |i| mb(i.usage.mem))?;
+    // 디스크 외의 I/O도 섞인 값이라 조금 읽고 쓴 것은 뺀다.
+    let reading: Vec<&LiveItem> = live.items.iter().filter(|i| i.usage.io >= BUSY_IO).collect();
+    if !reading.is_empty() {
+        list(&mut out, "많이 읽고 쓰는 것", reading, |i| i.usage.io)?;
+    }
     let dev: Vec<&LiveItem> =
         live.items.iter().filter(|i| matches!(i.usage.key.kind, Kind::Dev | Kind::Docker)).collect();
     if !dev.is_empty() {
@@ -105,6 +113,12 @@ pub fn events(hours: f64) -> Result<String> {
             clock(mt)
         )?;
     }
+    for (a, b) in store.away(since)? {
+        match b {
+            Some(b) => writeln!(out, "사람이 자리를 비운 시간: {}~{}", clock(a), clock(b))?,
+            None => writeln!(out, "사람이 {}부터 자리를 비우고 있습니다", clock(a))?,
+        }
+    }
     for (a, b) in gaps(&store, since, until)? {
         writeln!(out, "기록 없음: {}~{}(절전이었거나 Moonlet이 꺼져 있었습니다)", clock(a), clock(b))?;
     }
@@ -142,7 +156,7 @@ pub fn at(when: &str, minutes: i64) -> Result<String> {
         mem / 1024.0,
         size(net)
     )?;
-    for (title, order) in [("CPU를 많이 쓴 것", "2"), ("메모리를 많이 쓴 것", "4")] {
+    for (title, order) in [("CPU를 많이 쓴 것", "2"), ("메모리를 많이 쓴 것", "4"), ("많이 읽고 쓴 것", "5")] {
         writeln!(out, "\n{title}")?;
         let sql = format!(
             "SELECT item, SUM(cpu) / ?3, MAX(cpu_max), AVG(mem), SUM(io) / ?3, SUM(net) / ?3
@@ -275,6 +289,8 @@ fn list_usage(store: &Store, out: &mut String, sql: &str, a: i64, b: i64, n: i64
         write!(out, "- {}: CPU {:.1}%(최고 {:.0}%), 메모리 {}", key.title(), r.get::<_, f64>(1)?, r.get::<_, f64>(2)?, gb(r.get(3)?))?;
         if key.kind == Kind::Docker {
             write!(out, ", 네트워크 {}/s, 디스크 {}/s", size(net), size(io))?;
+        } else if io >= BUSY_IO {
+            write!(out, ", 읽고 쓰기 {}/s", size(io))?;
         }
         writeln!(out)?;
         count += 1;
@@ -365,6 +381,8 @@ fn item(i: &LiveItem) -> String {
     let mut s = format!("{}: CPU {:.1}%, 메모리 {}", u.key.title(), u.cpu, gb(mb(u.mem)));
     if u.key.kind == Kind::Docker {
         let _ = write!(s, ", 네트워크 {}/s, 디스크 {}/s", size(u.net), size(u.io));
+    } else if u.io >= BUSY_IO {
+        let _ = write!(s, ", 읽고 쓰기 {}/s", size(u.io));
     }
     match &i.usual {
         Some(b) => s + &format!(" [평소 {}]", range(b)),

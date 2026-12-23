@@ -12,12 +12,14 @@ use windows_sys::Win32::System::Performance::{
 /// 100에서 자르지 않는다(pdh.h). `windows-sys`에는 이 상수가 없다.
 const PDH_FMT_NOCAP100: u32 = 0x8000;
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Rates {
     /// 가장 바쁜 엔진의 사용률.
     pub gpu: f64,
     /// 가장 바쁜 디스크의 활성 시간 비율.
     pub disk: f64,
+    /// 그 디스크의 드라이브. 예: `F:`
+    pub disk_name: String,
     /// 초당 주고받은 바이트.
     pub net: f64,
 }
@@ -73,12 +75,18 @@ impl Counters {
             *engines.entry(engine.to_owned()).or_default() += v;
         }
         let max = |it: &mut dyn Iterator<Item = f64>| it.fold(0.0, f64::max);
-        let disk = self.values(self.disk);
+        // 인스턴스 이름은 `1 F:`나 `0 C: D:`처럼 번호 뒤에 드라이브가 온다.
+        let disks = self.values(self.disk).into_iter().filter(|(n, _)| n != "_Total").map(|(n, idle)| {
+            let drive = n.split_once(' ').map_or(String::new(), |(_, d)| d.to_owned());
+            ((100.0 - idle).clamp(0.0, 100.0), drive)
+        });
+        let (disk, disk_name) = disks.max_by(|a, b| a.0.total_cmp(&b.0)).unwrap_or_default();
         // 가상 어댑터는 같은 통신을 한 번 더 세므로 더하지 않고 가장 큰 것을 쓴다.
         let net = self.values(self.net);
         Ok(Some(Rates {
             gpu: max(&mut engines.into_values()).min(100.0),
-            disk: max(&mut disk.iter().filter(|(n, _)| n != "_Total").map(|(_, v)| (100.0 - v).clamp(0.0, 100.0))),
+            disk,
+            disk_name,
             net: max(&mut net.iter().map(|(_, v)| *v)),
         }))
     }

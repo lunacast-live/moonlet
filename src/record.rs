@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
+use crate::away::Away;
 use crate::detect::Detector;
 use crate::docker;
 use crate::group::{DOCKER_SELF, Grouper, Key, Kind, Usage};
@@ -67,6 +68,7 @@ pub fn run() -> Result<()> {
     let mut minute = Accumulator::default();
     let mut minute_at = store::now() / 60;
     let mut learned = Instant::now();
+    let mut away = Away::default();
     let me = std::process::id();
 
     for n in 0u64.. {
@@ -90,6 +92,8 @@ pub fn run() -> Result<()> {
                 learned = Instant::now();
             }
         }
+
+        away.step(&store, t)?;
 
         // GPU 카운터는 인스턴스가 많아 한 번 걸러 읽는다.
         if n.is_multiple_of(2) {
@@ -145,6 +149,7 @@ pub fn run() -> Result<()> {
                 mem_total: totals.mem_total,
                 gpu: rates.gpu,
                 disk: rates.disk,
+                disk_name: rates.disk_name.clone(),
                 net: rates.net,
                 docker: docker_on,
                 items: items.into_iter().map(|u| LiveItem { usual: usual.of(&u.key), usage: u }).collect(),

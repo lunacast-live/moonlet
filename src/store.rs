@@ -61,6 +61,9 @@ pub struct Live {
     pub mem_total: u64,
     pub gpu: f64,
     pub disk: f64,
+    /// 가장 바쁜 디스크의 드라이브.
+    #[serde(default)]
+    pub disk_name: String,
     pub net: f64,
     pub docker: bool,
     pub items: Vec<LiveItem>,
@@ -185,6 +188,7 @@ impl Store {
                id INTEGER PRIMARY KEY, item INTEGER NOT NULL, start INTEGER NOT NULL, \"end\" INTEGER,
                cpu_sec REAL, cpu_max REAL, mem_max REAL);
              CREATE INDEX IF NOT EXISTS run_item ON run(item, start);
+             CREATE TABLE IF NOT EXISTS away(start INTEGER PRIMARY KEY, \"end\" INTEGER);
              CREATE TABLE IF NOT EXISTS live(id INTEGER PRIMARY KEY CHECK(id = 1), json TEXT NOT NULL);",
         )?;
         Ok(Self { db, ids: HashMap::new() })
@@ -201,7 +205,7 @@ impl Store {
 
     /// 앞서 갑자기 꺼졌다면 열린 채 남은 것을 마지막 기록 시각으로 닫는다.
     pub fn close_leftovers(&self) -> Result<()> {
-        for table in ["event", "run"] {
+        for table in ["event", "run", "away"] {
             self.db.execute(
                 &format!(
                     "UPDATE {table} SET \"end\" = MAX(start, COALESCE((SELECT MAX(t) + 60 FROM total), start))
@@ -339,6 +343,27 @@ impl Store {
         Ok(())
     }
 
+    /// 자리를 비우기 시작했다. 수집기가 다시 시작해 같은 자리 비움을 또 보면 이어 붙인다.
+    pub fn open_away(&self, start: i64) -> Result<()> {
+        self.db.execute("DELETE FROM away WHERE start >= ?", [start - 5])?;
+        self.db.execute("INSERT INTO away VALUES(?, NULL)", [start])?;
+        Ok(())
+    }
+
+    pub fn close_away(&self, end: i64) -> Result<()> {
+        self.db.execute("UPDATE away SET \"end\" = ? WHERE \"end\" IS NULL", [end])?;
+        Ok(())
+    }
+
+    /// 자리를 비운 시간들. 아직 돌아오지 않았으면 끝이 없다.
+    pub fn away(&self, since: i64) -> Result<Vec<(i64, Option<i64>)>> {
+        let mut q = self
+            .db
+            .prepare_cached("SELECT start, \"end\" FROM away WHERE COALESCE(\"end\", ?1) >= ?1 ORDER BY start")?;
+        let rows = q.query_map([since], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn prune(&self) -> Result<()> {
         let day = 86_400;
         let t = now();
@@ -346,6 +371,7 @@ impl Store {
         self.db.execute("DELETE FROM detail WHERE t < ?", [t - KEEP_DETAIL_DAYS * day])?;
         self.db.execute("DELETE FROM total WHERE t < ?", [t - KEEP_TOTAL_DAYS * day])?;
         self.db.execute("DELETE FROM event WHERE \"end\" < ?", [t - KEEP_TOTAL_DAYS * day])?;
+        self.db.execute("DELETE FROM away WHERE \"end\" < ?", [t - KEEP_TOTAL_DAYS * day])?;
         self.db.execute("DELETE FROM run WHERE \"end\" < ?", [t - KEEP_TOTAL_DAYS * day])?;
         Ok(())
     }
