@@ -17,10 +17,16 @@ use moonlet::sample::{ProcId, Sampler, Totals};
 use moonlet::store::{self, Baseline, Event, Live, More, Range, Store, mb};
 use moonlet::usual::{self, Usual};
 
+use crate::unit::Unit;
+
 const TICK: Duration = Duration::from_secs(2);
 /// 기록에서 읽는 값을 다시 읽는 간격.
 const RELOAD: Duration = Duration::from_secs(10);
 const RELEARN: Duration = Duration::from_secs(1800);
+/// 하루 평균처럼 천천히 바뀌고 읽을 것이 많은 값.
+const REMEAN: Duration = Duration::from_secs(60);
+/// 자세히 볼 때 그리는 그래프의 길이(초).
+pub const DETAIL: i64 = 6 * 3600;
 /// 수집기의 기록이 이보다 늦으면 멈춘 것으로 본다.
 const STALE_SECS: i64 = 60;
 pub const DAY: i64 = 86_400;
@@ -29,13 +35,52 @@ pub const DAY: i64 = 86_400;
 #[derive(Clone, PartialEq, Debug)]
 pub struct Want {
     pub big: bool,
-    /// 시간 그래프의 길이(초).
-    pub span: i64,
-    /// 지난 시각을 보고 있으면 그 시각.
+    /// 「지난 일」을 보고 있으면 그 기간.
+    pub past: Option<Period>,
+    /// 그 안에서 고른 시각.
     pub at: Option<i64>,
-    pub open: Option<Key>,
+    pub open: Option<Open>,
     /// 이 시각까지의 자리 비움은 이미 확인했다.
     pub seen: i64,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Period {
+    /// 지금까지의 길이(초).
+    Last(i64),
+    /// 자리를 비운 동안.
+    Away(i64, i64),
+}
+
+impl Period {
+    fn range(self, now: i64) -> (i64, i64) {
+        match self {
+            Period::Last(secs) => (now - secs, now),
+            Period::Away(a, b) => (a, b),
+        }
+    }
+
+    /// 그래프의 한 점이 덮는 길이. 점이 90개쯤 되게 한다.
+    pub fn step(self) -> i64 {
+        let (a, b) = self.range(0);
+        ((b - a) / 90 / 60).max(1) * 60
+    }
+}
+
+/// 옆에 자세히 열어 둔 것.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Open {
+    Unit(Unit),
+    Item(Key),
+}
+
+impl Open {
+    pub fn has(&self, key: &Key) -> bool {
+        match self {
+            Open::Unit(u) => Unit::of(key) == *u,
+            Open::Item(k) => k == key,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -54,9 +99,7 @@ pub struct Child {
 pub struct Row {
     pub usage: Usage,
     pub usual: Option<Baseline>,
-    /// 지난 시각의 기록에는 없다.
     pub procs: Vec<Child>,
-    /// 지난 시각에는 비어 있다.
     pub more: More,
 }
 
@@ -75,14 +118,39 @@ pub struct Point {
     pub mem: f64,
 }
 
-#[derive(Clone, Debug)]
+/// 아직 확인하지 않은 자리 비움. 여러 번이면 처음부터 끝까지다.
+#[derive(Clone, Copy, Debug)]
 pub struct Away {
+    pub start: i64,
     pub end: i64,
-    /// 비운 시간을 모두 더한 길이.
-    pub secs: i64,
+    /// 그동안 평소와 달랐던 일의 수.
+    pub count: usize,
+}
+
+/// 묶음마다의 평균 CPU(%)와 메모리(MB).
+pub type Mean = Vec<(Key, f64, f64)>;
+
+/// 「지난 일」이 보여 주는 기간의 기록.
+#[derive(Clone, Debug)]
+pub struct Chart {
+    pub period: Period,
+    pub from: i64,
+    pub to: i64,
+    pub points: Vec<Point>,
+    pub away: Vec<(i64, i64)>,
     pub events: Vec<Event>,
-    /// 그동안 CPU를 많이 쓴 것과 평균 사용률.
-    pub top: Vec<(Key, f64)>,
+    pub mean: Arc<Mean>,
+}
+
+/// 평소의 CPU와 메모리.
+type Normal = (Range, Range);
+
+/// 열어 둔 것의 지난 기록. 여기서는 메모리가 MB다.
+#[derive(Clone, Default, Debug)]
+pub struct Detail {
+    pub points: Vec<Point>,
+    /// 여러 묶음을 더한 값의 평소 범위. 묶음 하나를 열었으면 `Row::usual`을 쓴다.
+    pub usual: Option<Normal>,
 }
 
 /// 기록 파일에서 읽은 것.
@@ -92,18 +160,18 @@ pub struct Past {
     pub error: Option<String>,
     /// 수집기가 돌고 있는가.
     pub recording: bool,
-    pub docker: bool,
     pub hour: Vec<Point>,
-    pub points: Vec<Point>,
-    pub away: Vec<(i64, i64)>,
+    /// 지금 계속되는, 평소와 다른 일.
     pub events: Vec<Event>,
-    /// 아직 확인하지 않은 자리 비움.
     pub unseen: Option<Away>,
-    /// `Want::at`의 답. 기록이 없으면 안쪽이 `None`이다.
-    pub at: Option<(i64, Option<Frame>)>,
-    pub detail: Option<(Key, Vec<Point>)>,
-    /// 전체 CPU(%)와 메모리(%)의 평소 범위.
-    pub usual: Option<(Range, Range)>,
+    /// 하루 안에 마지막으로 자리를 비운 시간.
+    pub last_away: Option<(i64, i64)>,
+    pub chart: Option<Arc<Chart>>,
+    /// `Want::at`의 답.
+    pub at: Option<(i64, Mean)>,
+    pub detail: Option<(Open, Detail)>,
+    /// 평소를 비교할 만큼 기록이 쌓였는가.
+    pub learned: bool,
     /// 드라이브에 지금 남은 공간.
     pub drives: Vec<Drive>,
 }
@@ -184,7 +252,10 @@ fn run(
                 book.store = None;
                 Past { error: Some(format!("{e:#}")), ..Past::default() }
             }));
-            let open = want.open.as_ref().filter(|k| want.big && want.at.is_none() && k.kind == Kind::Docker);
+            let open = match &want.open {
+                Some(Open::Item(k)) if want.big && k.kind == Kind::Docker => Some(k),
+                _ => None,
+            };
             if let Some((key, m)) = open.and_then(|k| Some((k, book.more.get(k)?))) {
                 let _ = look.send((key.clone(), m.containers.clone()));
             }
@@ -279,9 +350,12 @@ struct Book {
     store: Option<Store>,
     learned: Option<Instant>,
     usual: Usual,
-    total: Option<(Range, Range)>,
+    learned_enough: bool,
     containers: Vec<Usage>,
     more: HashMap<Key, More>,
+    mean: Option<(Period, Instant, Arc<Mean>)>,
+    /// 열어 둔 것의 평소 범위.
+    opened: Option<(Open, Instant, Option<Normal>)>,
 }
 
 impl Book {
@@ -295,7 +369,9 @@ impl Book {
         let t = store::now();
         if self.learned.is_none_or(|l| l.elapsed() > RELEARN) {
             self.usual = Usual::learn(store)?;
-            self.total = total_usual(store, t)?;
+            let minutes: isize =
+                store.db.query_row("SELECT COUNT(*) FROM total WHERE t > ?", [t - 7 * DAY], |r| r.get(0))?;
+            self.learned_enough = minutes >= usual::ENOUGH_MINUTES as isize;
             self.learned = Some(Instant::now());
         }
         let live = store.live()?.unwrap_or_default();
@@ -308,61 +384,49 @@ impl Book {
             HashMap::new()
         };
 
-        let mut out = Past { recording, docker: live.docker, usual: self.total, ..Past::default() };
-        out.hour = points(store, t - 3600, 60)?;
-        let since = t - DAY;
+        let mut out = Past { recording, learned: self.learned_enough, ..Past::default() };
+        out.hour = points(store, (t - 3600, t), 60)?;
         out.unseen = unseen(store, t, want.seen)?;
+        out.events = store.events(t, t)?.into_iter().filter(|e| e.end.is_none()).collect();
         if !want.big {
-            // 접힌 창에는 지금 계속되는 일만 보인다.
-            out.events = store.events(t, t)?.into_iter().filter(|e| e.end.is_none()).collect();
             return Ok(out);
         }
         out.drives = drive::drives();
-        out.events = store.events(since, t)?;
-        let from = t - want.span;
-        out.points = points(store, from, step(want.span))?;
-        out.away = store.away(from)?.into_iter().map(|(a, b)| (a, b.unwrap_or(t))).collect();
-        if let Some(at) = want.at {
-            out.at = Some((at, self.frame(store, at)?));
+        out.last_away = store.away(t - DAY)?.into_iter().filter_map(|(a, b)| Some((a, b?))).next_back();
+        if let Some(period) = want.past {
+            let (from, to) = period.range(t);
+            let old = self.mean.take().filter(|(p, at, _)| *p == period && at.elapsed() < REMEAN);
+            let (_, at, mean) = match old {
+                Some(m) => m,
+                None => (period, Instant::now(), Arc::new(mean(store, from, to)?)),
+            };
+            self.mean = Some((period, at, mean.clone()));
+            out.chart = Some(Arc::new(Chart {
+                period,
+                from,
+                to,
+                points: points(store, (from, to), period.step())?,
+                away: store.away(from)?.into_iter().map(|(a, b)| (a, b.unwrap_or(t))).filter(|a| a.0 < to).collect(),
+                events: store.events(from, to)?,
+                mean,
+            }));
+            if let Some(at) = want.at {
+                let start = at / period.step() * period.step();
+                out.at = Some((at, self::mean(store, start, start + period.step())?));
+            }
         }
-        if let Some(key) = &want.open {
-            out.detail = Some((key.clone(), detail(store, key, from, step(want.span))?));
+        if let Some(open) = &want.open {
+            let ids = ids(store, open)?;
+            let old = self.opened.take().filter(|(o, at, _)| o == open && at.elapsed() < RELEARN);
+            let (_, at, usual) = match old {
+                Some(o) => o,
+                None if matches!(open, Open::Item(_)) => (open.clone(), Instant::now(), None),
+                None => (open.clone(), Instant::now(), together(store, open, &ids, t)?),
+            };
+            self.opened = Some((open.clone(), at, usual));
+            out.detail = Some((open.clone(), Detail { points: sums(store, &ids, t - DETAIL, 240)?, usual }));
         }
         Ok(out)
-    }
-
-    fn frame(&self, store: &Store, at: i64) -> Result<Option<Frame>> {
-        let t: Option<i64> =
-            store.db.query_row("SELECT MAX(t) FROM total WHERE t <= ?1 AND t > ?1 - 120", [at], |r| r.get(0))?;
-        let Some(t) = t else { return Ok(None) };
-        let mem_total = store.live()?.map_or(0, |l| l.mem_total);
-        let mut out = store.db.query_row("SELECT cpu, mem, gpu, disk, net FROM total WHERE t = ?", [t], |r| {
-            Ok(Frame {
-                totals: Totals { cpu: r.get(0)?, mem_used: bytes(r.get(1)?), mem_total, ..Totals::default() },
-                rates: Rates { gpu: r.get(2)?, disk: r.get(3)?, net: r.get(4)?, ..Rates::default() },
-                rows: Vec::new(),
-            })
-        })?;
-        let mut q = store.db.prepare_cached(
-            "SELECT kind, place, name, cpu, mem, io, net, procs, gpu, vram FROM usage JOIN item ON id = item WHERE t = ?",
-        )?;
-        let rows = q.query_map([t], |r| {
-            Ok(Usage {
-                key: Key { kind: Kind::parse(&r.get::<_, String>(0)?), place: r.get(1)?, name: r.get(2)? },
-                cpu: r.get(3)?,
-                mem: bytes(r.get(4)?),
-                io: r.get(5)?,
-                net: r.get(6)?,
-                procs: r.get(7)?,
-                gpu: r.get(8)?,
-                vram: bytes(r.get(9)?),
-            })
-        })?;
-        for usage in rows {
-            let usage = usage?;
-            out.rows.push(Row { usual: self.usual.of(&usage.key), usage, procs: Vec::new(), more: More::default() });
-        }
-        Ok(Some(out))
     }
 }
 
@@ -371,32 +435,68 @@ fn containers(live: &Live) -> Vec<Usage> {
     all.map(|i| i.usage.clone()).collect()
 }
 
-/// 그래프의 점이 360개쯤 되게 묶는다.
-fn step(span: i64) -> i64 {
-    (span / 360 / 60).max(1) * 60
-}
-
-fn points(store: &Store, since: i64, step: i64) -> Result<Vec<Point>> {
+fn points(store: &Store, (from, to): (i64, i64), step: i64) -> Result<Vec<Point>> {
     let total = store.live()?.map_or(0.0, |l| mb(l.mem_total)).max(1.0);
-    let mut q = store
-        .db
-        .prepare_cached("SELECT t / ?1 * ?1, AVG(cpu), AVG(mem) FROM total WHERE t >= ?2 GROUP BY 1 ORDER BY 1")?;
-    let rows = q.query_map([step, since], |r| {
+    let mut q = store.db.prepare_cached(
+        "SELECT t / ?1 * ?1, AVG(cpu), AVG(mem) FROM total WHERE t >= ?2 AND t <= ?3 GROUP BY 1 ORDER BY 1",
+    )?;
+    let rows = q.query_map([step, from, to], |r| {
         Ok(Point { t: r.get(0)?, cpu: r.get(1)?, mem: r.get::<_, f64>(2)? / total * 100.0 })
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// 여기서는 메모리가 MB다.
-fn detail(store: &Store, key: &Key, since: i64, step: i64) -> Result<Vec<Point>> {
+/// 그동안 한 번이라도 돈 것의 평균. 꺼져 있던 시간은 0으로 센다.
+fn mean(store: &Store, from: i64, to: i64) -> Result<Mean> {
     let mut q = store.db.prepare_cached(
-        "SELECT t / ?1 * ?1, AVG(cpu), AVG(mem) FROM usage JOIN item ON id = item
-         WHERE t >= ?2 AND kind = ?3 AND place = ?4 AND name = ?5 GROUP BY 1 ORDER BY 1",
+        "SELECT kind, place, name, cpu, mem FROM (
+           SELECT item, SUM(cpu) / n AS cpu, SUM(mem) / n AS mem
+           FROM usage, (SELECT MAX(COUNT(*), 1) AS n FROM total WHERE t >= ?1 AND t < ?2)
+           WHERE t >= ?1 AND t < ?2 GROUP BY item) JOIN item ON id = item",
     )?;
-    let rows = q.query_map((step, since, key.kind.as_str(), &key.place, &key.name), |r| {
-        Ok(Point { t: r.get(0)?, cpu: r.get(1)?, mem: r.get(2)? })
+    let rows = q.query_map([from, to], |r| {
+        let key = Key { kind: Kind::parse(&r.get::<_, String>(0)?), place: r.get(1)?, name: r.get(2)? };
+        Ok((key, r.get(3)?, r.get(4)?))
     })?;
     Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// 열어 둔 것에 든 묶음의 번호. SQL에 그대로 넣을 수 있게 쉼표로 잇는다.
+fn ids(store: &Store, open: &Open) -> Result<String> {
+    let mut q = store.db.prepare_cached("SELECT id, kind, place, name FROM item")?;
+    let mut rows = q.query([])?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        let key = Key { kind: Kind::parse(&r.get::<_, String>(1)?), place: r.get(2)?, name: r.get(3)? };
+        if open.has(&key) {
+            out.push(r.get::<_, i64>(0)?.to_string());
+        }
+    }
+    Ok(out.join(","))
+}
+
+/// 여러 묶음을 1분마다 더한 뒤 `step`초씩 평균한 것.
+fn sums(store: &Store, ids: &str, since: i64, step: i64) -> Result<Vec<Point>> {
+    let mut q = store.db.prepare(&format!(
+        "SELECT t / ?1 * ?1, AVG(cpu), AVG(mem) FROM
+           (SELECT t, SUM(cpu) AS cpu, SUM(mem) AS mem FROM usage WHERE item IN ({ids}) AND t >= ?2 GROUP BY t)
+         GROUP BY 1 ORDER BY 1"
+    ))?;
+    let rows = q.query_map([step, since], |r| Ok(Point { t: r.get(0)?, cpu: r.get(1)?, mem: r.get(2)? }))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// 여러 묶음을 더한 값의 평소 범위. 평소와 달랐던 시간은 뺀다.
+fn together(store: &Store, open: &Open, ids: &str, t: i64) -> Result<Option<Normal>> {
+    let mut all = sums(store, ids, t - 7 * DAY, 60)?;
+    let events = store.events(t - 3 * DAY, t)?;
+    let odd: Vec<_> = events.iter().filter(|e| e.item.as_ref().is_some_and(|k| open.has(k))).collect();
+    all.retain(|p| !odd.iter().any(|e| p.t >= e.start - 120 && e.end.is_none_or(|end| p.t <= end)));
+    if all.len() < usual::ENOUGH_MINUTES {
+        return Ok(None);
+    }
+    let range = |f: fn(&Point) -> f64| usual::range(&mut all.iter().map(|p| f(p) as f32).collect::<Vec<_>>());
+    Ok(Some((range(|p| p.cpu), range(|p| p.mem))))
 }
 
 /// 아직 확인하지 않은 자리 비움을 모두 합친다. 잠깐 들여다보고 다시 나가도 앞의 일이 사라지지 않게 한다.
@@ -409,29 +509,7 @@ fn unseen(store: &Store, t: i64, seen: i64) -> Result<Option<Away>> {
     };
     let mut events = store.events(*start, *end)?;
     events.retain(|e| all.iter().any(|(a, b)| e.start < *b && e.end.is_none_or(|end| end > *a)));
-    let mut q = store.db.prepare_cached(
-        "WITH gone AS (SELECT t FROM total JOIN away ON t >= start AND t < \"end\" WHERE \"end\" > ?1)
-         SELECT place, name, kind, SUM(cpu) / (SELECT COUNT(*) FROM gone) FROM usage JOIN item ON id = item
-         WHERE t IN gone AND kind <> 'system' GROUP BY item ORDER BY 4 DESC LIMIT 3",
-    )?;
-    let top = q.query_map([since], |r| {
-        Ok((Key { place: r.get(0)?, name: r.get(1)?, kind: Kind::parse(&r.get::<_, String>(2)?) }, r.get(3)?))
-    })?;
-    let top = top.collect::<Result<Vec<_>, _>>()?;
-    Ok(Some(Away { end: *end, secs: all.iter().map(|(a, b)| b - a).sum(), events, top }))
-}
-
-fn total_usual(store: &Store, t: i64) -> Result<Option<(Range, Range)>> {
-    let all = points(store, t - 7 * DAY, 60)?;
-    if all.len() < usual::ENOUGH_MINUTES {
-        return Ok(None);
-    }
-    let range = |f: fn(&Point) -> f64| usual::range(&mut all.iter().map(|p| f(p) as f32).collect::<Vec<_>>());
-    Ok(Some((range(|p| p.cpu), range(|p| p.mem))))
-}
-
-fn bytes(mb: f64) -> u64 {
-    (mb * 1_048_576.0) as u64
+    Ok(Some(Away { start: *start, end: *end, count: events.len() }))
 }
 
 /// 최근 값을 담은 한 시간짜리 그래프. 1분 기록의 끝에 지금 값을 붙인다.
@@ -445,15 +523,6 @@ pub fn hour(data: &Data) -> VecDeque<Point> {
 
 pub fn mem_pct(t: &Totals) -> f64 {
     t.mem_used as f64 / t.mem_total.max(1) as f64 * 100.0
-}
-
-/// 기록이 빈 구간. 첫 기록보다 앞은 Moonlet을 쓰기 전일 수 있어 세지 않는다.
-pub fn gap_after(points: &[Point], now: i64) -> Vec<(i64, i64)> {
-    let gap = crate::theme::gap(points);
-    let mut out: Vec<(i64, i64)> =
-        points.windows(2).filter(|w| w[1].t - w[0].t > gap).map(|w| (w[0].t, w[1].t)).collect();
-    out.extend(points.last().filter(|p| now - p.t > gap + 60).map(|p| (p.t, now)));
-    out
 }
 
 #[cfg(test)]
@@ -473,8 +542,8 @@ mod tests {
         store.db.execute_batch(&sql).unwrap();
         let a = unseen(&store, t, 0).unwrap().unwrap();
         // 자리에 있던 동안의 일은 빠지고, 아직 돌아오지 않은 것은 세지 않는다.
-        assert_eq!((a.end, a.secs, a.events.len()), (t - 3000, 4000, 1));
-        assert_eq!(unseen(&store, t, t - 6000).unwrap().unwrap().secs, 1000);
+        assert_eq!((a.start, a.end, a.count), (t - 9000, t - 3000, 1));
+        assert_eq!(unseen(&store, t, t - 6000).unwrap().unwrap().start, t - 4000);
         assert!(unseen(&store, t, t - 3000).unwrap().is_none());
     }
 }

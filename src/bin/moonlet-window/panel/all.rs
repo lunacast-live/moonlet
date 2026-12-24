@@ -1,0 +1,196 @@
+//! 「전체」 탭. 모든 묶음을 찾고 정렬하는 표.
+
+use std::collections::HashMap;
+
+use eframe::egui::{self, Color32, CursorIcon, Rect, Role, ScrollArea, Sense, Ui, UiBuilder, WidgetInfo, pos2, vec2};
+use moonlet::ask;
+use moonlet::bank;
+use moonlet::group::{Key, Kind};
+
+use super::{By, View, item, left, pct, say};
+use crate::feed::{Data, Row};
+use crate::icon::{Icon, icon};
+use crate::theme::*;
+use crate::unit::{self, Unit};
+
+const LINE_HEIGHT: f32 = 36.0;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kinds {
+    All,
+    Dev,
+    App,
+    System,
+    Bank,
+}
+
+const KINDS: [(Kinds, &str); 5] = [
+    (Kinds::All, "모두"),
+    (Kinds::Dev, "개발"),
+    (Kinds::App, "앱"),
+    (Kinds::System, "시스템"),
+    (Kinds::Bank, "은행 보안"),
+];
+
+fn kind(key: &Key) -> Kinds {
+    match key.kind {
+        Kind::Dev | Kind::Agent | Kind::Docker => Kinds::Dev,
+        Kind::System => Kinds::System,
+        Kind::App if key.place == bank::PLACE => Kinds::Bank,
+        Kind::App => Kinds::App,
+    }
+}
+
+/// 표가 마지막으로 놓인 순서. 줄을 열어 두었거나 고르는 중이면 이대로 두어 누르려던 줄이 달아나지 않게 한다.
+#[derive(Clone, Default)]
+pub struct Order {
+    /// 이 가운데 하나라도 바뀌면 다시 정렬한다.
+    by: Option<(Kinds, By, String)>,
+    rows: Vec<Key>,
+}
+
+/// 이름, PID, 포트 가운데 하나라도 맞는가.
+fn matches(r: &Row, search: &str) -> bool {
+    let s = search.trim().to_lowercase();
+    let key = &r.usage.key;
+    if s.is_empty() || key.title().to_lowercase().contains(&s) || unit::label(key).contains(&s) {
+        return true;
+    }
+    let number = s.parse::<u32>().ok();
+    number.is_some_and(|n| r.more.ports.iter().any(|p| u32::from(*p) == n) || r.procs.iter().any(|c| c.id.pid == n))
+        || r.procs.iter().any(|c| c.name.to_lowercase().contains(&s))
+}
+
+/// 이름 뒤에 놓이는 네 칸.
+const COLUMNS: [(By, &str, f32); 4] =
+    [(By::Cpu, "CPU", 150.0), (By::Mem, "메모리", 160.0), (By::Gpu, "GPU", 70.0), (By::Io, "디스크", 96.0)];
+
+fn columns(rect: Rect) -> (Rect, [Rect; 4]) {
+    let mut x = rect.right() - 14.0;
+    let mut out = [Rect::NOTHING; 4];
+    // 좁으면 CPU와 메모리만 남긴다.
+    let shown = if rect.width() < 660.0 { 2 } else { COLUMNS.len() };
+    for (i, (_, _, w)) in COLUMNS.iter().enumerate().take(shown).rev() {
+        out[i] = Rect::from_min_max(pos2(x - w, rect.top()), pos2(x, rect.bottom()));
+        x -= w + 12.0;
+    }
+    (Rect::from_min_max(pos2(rect.left() + 14.0, rect.top()), pos2(x, rect.bottom())), out)
+}
+
+pub fn ui(ui: &mut Ui, rect: Rect, data: &Data, v: &mut View) {
+    let width = choose_width(ui, &KINDS);
+    choose(ui, pos2(rect.right() - width, rect.top()), 42.0, &KINDS, &mut v.kind);
+    search(ui, Rect::from_min_max(rect.min, pos2(rect.right() - width - GAP, rect.top() + 42.0)), &mut v.search);
+    let head = Rect::from_min_size(pos2(rect.left(), rect.top() + 48.0), vec2(rect.width(), 32.0));
+    for (cell, (by, name, _)) in columns(head).1.into_iter().zip(COLUMNS).filter(|(c, _)| c.is_positive()) {
+        let r = press(ui, cell, &format!("{name}순"));
+        let on = v.sort == by;
+        let f = font(14.0, if on { Bold } else { Regular });
+        let color = if on || r.hovered() { INK } else { DIM };
+        text(ui.painter(), cell.right_center() - vec2(10.0, 0.0), Side::Right, name, f, color);
+        if r.clicked() {
+            v.sort = by;
+        }
+    }
+    let body = rect.with_min_y(head.bottom() + 2.0);
+    let Some((_, _, frame)) = &data.now else {
+        return say(ui.painter(), body, "값을 읽는 중입니다.");
+    };
+    let mut rows: Vec<&Row> = frame
+        .rows
+        .iter()
+        .filter(|r| v.kind == Kinds::All || kind(&r.usage.key) == v.kind)
+        .filter(|r| matches(r, &v.search))
+        .collect();
+    if rows.is_empty() {
+        let s = match v.kind {
+            _ if !v.search.trim().is_empty() => "찾는 것이 없습니다. 이름, 포트, PID로 찾을 수 있습니다.",
+            Kinds::Bank => "은행 보안 프로그램이 돌고 있지 않습니다.",
+            _ => "실행 중인 것이 없습니다.",
+        };
+        return say(ui.painter(), body, s);
+    }
+    let order = |r: &Row| (v.sort.of(&r.usage), r.usage.mem as f64);
+    rows.sort_by(|a, b| order(b).partial_cmp(&order(a)).unwrap_or(std::cmp::Ordering::Equal));
+    let by = Some((v.kind, v.sort, v.search.clone()));
+    let aiming = ui.rect_contains_pointer(body) && ui.input(|i| i.pointer.time_since_last_movement() < 5.0);
+    if v.order.by == by && (v.open.is_some() || aiming) {
+        let places: HashMap<&Key, usize> = v.order.rows.iter().zip(0..).collect();
+        rows.sort_by_key(|r| places.get(&r.usage.key).copied().unwrap_or(usize::MAX));
+    }
+    v.order = Order { by, rows: rows.iter().map(|r| r.usage.key.clone()).collect() };
+    let most = |by: By, least: f64| rows.iter().map(|r| by.of(&r.usage)).fold(least, f64::max);
+    let most = (most(By::Cpu, 10.0), most(By::Mem, 500.0));
+    let mut inner = ui.new_child(UiBuilder::new().max_rect(body));
+    ScrollArea::vertical().id_salt("table").auto_shrink(false).show_rows(
+        &mut inner,
+        LINE_HEIGHT,
+        rows.len(),
+        |ui, seen| {
+            for r in &rows[seen] {
+                line(ui, r, most, v);
+            }
+        },
+    );
+}
+
+fn search(ui: &mut Ui, rect: Rect, s: &mut String) {
+    ui.painter().rect_filled(rect, 10.0, SOFT);
+    icon(ui.painter(), pos2(rect.left() + 24.0, rect.center().y), 20.0, Icon::Find, DIM);
+    let edit = egui::TextEdit::singleline(s)
+        .hint_text(egui::RichText::new("이름이나 포트").color(DIM))
+        .font(font(16.0, Regular))
+        .frame(egui::Frame::NONE)
+        .desired_width(f32::INFINITY);
+    left(ui, Rect::from_min_max(rect.min + vec2(44.0, 0.0), rect.max - vec2(12.0, 0.0)), |ui| {
+        let r = ui.add(edit);
+        r.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "찾기"));
+    });
+}
+
+fn line(ui: &mut Ui, r: &Row, most: (f64, f64), v: &mut View) {
+    let u = &r.usage;
+    let on = matches!(&v.open, Some(o) if o.has(&u.key));
+    let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), LINE_HEIGHT), Sense::click());
+    resp.widget_info(|| WidgetInfo::selected(Role::Button, true, on, u.key.title()));
+    let p = ui.painter();
+    if on || resp.hovered() || resp.has_focus() {
+        p.rect_filled(rect, 8.0, SOFT);
+    }
+    let y = rect.center().y;
+    let (name, cells) = columns(rect);
+    icon(p, pos2(name.left() + 10.0, y), 18.0, unit::icon(&u.key), DIM);
+    let at = name.left() + 38.0;
+    let label = unit::label(&u.key);
+    let w = fit(p, pos2(at, y), Side::Left, label, font(15.0, Medium), INK, name.right() - at);
+    if let Unit::Place(place) = Unit::of(&u.key) {
+        let x = at + w + 8.0;
+        fit(p, pos2(x, y), Side::Left, unit::short(&place), font(14.0, Regular), DIM, (name.right() - x).max(0.0));
+    }
+    let faint = Color32::from_rgb(114, 120, 127);
+    let value = |rect: Rect, s: Option<String>, part: Option<(f64, Color32)>| {
+        if !rect.is_positive() {
+            return;
+        }
+        let bar = rect.shrink2(vec2(0.0, 5.0));
+        if let Some((part, color)) = part {
+            let w = part.clamp(0.0, 1.0) as f32 * bar.width();
+            if w >= 1.0 {
+                p.rect_filled(bar.with_max_x(bar.left() + w), 6.0, color);
+            }
+        }
+        let color = if s.is_some() { INK } else { faint };
+        let s = s.unwrap_or_else(|| "–".into());
+        num(p, pos2(rect.right() - 10.0, y), Side::Right, &s, font(15.0, Bold), color);
+    };
+    let [cpu, mem, gpu, io] = cells;
+    let grey = Color32::from_rgb(80, 84, 90);
+    value(cpu, (u.cpu >= 0.05).then(|| pct(u.cpu)), Some((u.cpu / most.0, grey)));
+    let used = By::Mem.of(u);
+    value(mem, Some(ask::gb(used)), Some((used / most.1, Color32::from_rgb(60, 85, 127))));
+    value(gpu, (u.gpu >= 0.5).then(|| pct(u.gpu)), None);
+    value(io, (u.io >= 100_000.0).then(|| format!("{}/s", ask::size(u.io))), None);
+    if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+        v.open(if on { None } else { item(&u.key) });
+    }
+}

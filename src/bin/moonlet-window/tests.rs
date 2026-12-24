@@ -4,17 +4,18 @@ use std::cell::RefCell;
 use std::sync::Arc;
 use std::time::Instant;
 
-use eframe::egui::{Pos2, ViewportCommand, pos2, vec2};
+use eframe::egui::{Pos2, Vec2, ViewportCommand, pos2, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use moonlet::group::{Key, Kind, Usage};
 use moonlet::pdh::Rates;
 use moonlet::sample::{ProcId, Totals};
 use moonlet::store::{Baseline, Event, More, Range, What};
 
-use crate::feed::{Away, Child, Data, Frame, Past, Point, Row};
-use crate::panel::{self, Act, Sort, View};
+use crate::feed::{Away, Chart, Child, DAY, Data, Frame, Open, Past, Period, Point, Row};
+use crate::panel::{self, Act, By, Tab, View};
 use crate::settings::{Metric, Settings, Shape};
+use crate::unit::Unit;
 use crate::widget;
 
 const GB: u64 = 1 << 30;
@@ -52,29 +53,41 @@ fn row(key: Key, cpu: f64, mem: u64, usual_mem: f64) -> Row {
     }
 }
 
+fn event(item: Option<Key>, what: What, start: i64, end: Option<i64>) -> Event {
+    Event { item, what, start, end, usual_hi: Some(900.0), first: 1000.0, peak: 4096.0, who: None }
+}
+
 fn data() -> Data {
     let t = moonlet::store::now();
-    let grown = key(Kind::Dev, "shop", "api");
+    let grown = key(Kind::Dev, "shop/cart-0a1b2c", "api");
+    let mut idle = row(key(Kind::Dev, "blog", "web Vite"), 0.0, GB, 2000.0);
+    idle.procs[0].id.pid = 4242;
+    idle.procs[0].priority = 6;
+    idle.more = More { ports: vec![5173], started: Some(t - 9000), quiet: Some(t - 7200), containers: Vec::new() };
+    let mut redis = row(key(Kind::Docker, "blog", "redis"), 0.5, GB / 50, 100.0);
+    redis.more = More { ports: vec![6379], started: Some(t - 600), quiet: None, containers: vec!["abc".into()] };
     let rows = vec![
         row(key(Kind::App, "", "Browser"), 12.0, 6 * GB, 8000.0),
         row(grown.clone(), 3.0, 4 * GB, 900.0),
-        row(key(Kind::Agent, "", "claude"), 2.0, GB, 2000.0),
+        row(key(Kind::Agent, "shop/cart-0a1b2c", "클로드 세션"), 2.0, GB, 2000.0),
         row(key(Kind::System, "", "Windows"), 1.0, GB, 2000.0),
+        row(key(Kind::App, moonlet::bank::PLACE, "IPinside"), 0.1, GB / 100, 100.0),
+        idle,
+        redis,
     ];
     let points: Vec<Point> = (0..60).map(|i| Point { t: t - 3600 + i * 60, cpu: 20.0, mem: 50.0 }).collect();
-    let event = Event {
-        item: Some(grown),
-        what: What::Memory,
-        start: t - 1800,
-        end: None,
-        usual_hi: Some(900.0),
-        first: 1000.0,
-        peak: 4096.0,
-        who: None,
-    };
+    let mut lights = event(Some(key(Kind::App, "", "Lights")), What::Relaunched, t - 900, Some(t - 60));
+    lights.who = Some("Helper".into());
+    lights.peak = 30.0;
+    let now = event(Some(grown.clone()), What::Memory, t - 1800, None);
+    let mut events = vec![now.clone(), lights];
+    // 많아도 프로그램마다 한 줄이다.
+    events.extend(
+        (0..40).map(|i| event(Some(grown.clone()), What::Memory, t - 40_000 + i * 600, Some(t - 39_800 + i * 600))),
+    );
     let frame = Frame {
         totals: Totals {
-            cpu: 18.0,
+            cpu: 25.0,
             mem_used: 16 * GB,
             mem_total: 32 * GB,
             commit_used: 40 * GB,
@@ -83,21 +96,33 @@ fn data() -> Data {
         rates: Rates { gpu: 5.0, disk: 3.0, net: 2_000_000.0, disk_name: "C:".into(), ..Default::default() },
         rows,
     };
+    let chart = Chart {
+        period: Period::Last(DAY),
+        from: t - DAY,
+        to: t,
+        points: points.clone(),
+        away: vec![(t - 7200, t - 600)],
+        events,
+        mean: Arc::new(vec![(key(Kind::App, "", "Browser"), 9.0, 6000.0), (grown, 2.0, 900.0)]),
+    };
+    let drive = |name: &str, free, total| moonlet::drive::Drive { name: name.into(), free, total };
     let past = Past {
         recording: true,
-        hour: points.clone(),
-        points,
-        events: vec![event.clone()],
-        unseen: Some(Away {
-            end: t - 600,
-            secs: 6600,
-            events: vec![event],
-            top: vec![(key(Kind::App, "", "Browser"), 9.0)],
-        }),
-        usual: Some((Range { lo: 5.0, hi: 30.0 }, Range { lo: 40.0, hi: 60.0 })),
+        hour: points,
+        events: vec![now],
+        unseen: Some(Away { start: t - 7200, end: t - 600, count: 2 }),
+        last_away: Some((t - 7200, t - 600)),
+        chart: Some(Arc::new(chart)),
+        learned: true,
+        drives: vec![drive("C:", 4 * GB, 500 * GB), drive("D:", 900 * GB, 2000 * GB)],
         ..Default::default()
     };
-    Data { now: Some((Instant::now(), t, Arc::new(frame))), past: Arc::new(past), inside: None }
+    let inside = Some(vec![moonlet::docker::Inner { name: "redis-server".into(), mem: GB / 60 }]);
+    Data {
+        now: Some((Instant::now(), t, Arc::new(frame))),
+        past: Arc::new(past),
+        inside: Some(Arc::new((key(Kind::Docker, "blog", "redis"), inside))),
+    }
 }
 
 #[derive(Default)]
@@ -107,25 +132,29 @@ struct Seen {
     ended: Vec<ProcId>,
     slowed: Vec<(ProcId, bool)>,
     stopped: Vec<String>,
+    browsed: Vec<u16>,
     collapsed: bool,
 }
 
 fn big<'a>(data: &'a Data, seen: &'a RefCell<Seen>) -> Harness<'a> {
-    Harness::builder()
-        .with_size(vec2(980.0, 1800.0))
-        .allow_missing_glyphs()
-        .with_context_setup(crate::theme::install)
-        .build_ui(move |ui| {
+    sized(data, seen, vec2(980.0, 860.0))
+}
+
+fn sized<'a>(data: &'a Data, seen: &'a RefCell<Seen>, size: Vec2) -> Harness<'a> {
+    Harness::builder().with_size(size).allow_missing_glyphs().with_context_setup(crate::theme::install).build_ui(
+        move |ui| {
             let mut s = seen.borrow_mut();
-            let Seen { settings, view, ended, slowed, stopped, collapsed } = &mut *s;
+            let Seen { settings, view, ended, slowed, stopped, browsed, collapsed } = &mut *s;
             match panel::ui(ui, data, settings, view) {
                 Some(Act::End(ids)) => ended.extend(ids),
                 Some(Act::Slow(ids, on)) => slowed.extend(ids.into_iter().map(|id| (id, on))),
                 Some(Act::Stop(_, ids)) => stopped.extend(ids),
+                Some(Act::Browse(port)) => browsed.push(port),
                 Some(Act::Collapse) => *collapsed = true,
                 None => {}
             }
-        })
+        },
+    )
 }
 
 /// 단추를 누를 때 창 옮기기가 함께 시작되면 Windows가 마우스를 가져가 눌리지 않는다.
@@ -150,11 +179,11 @@ fn 윗막대의_단추는_창을_끌지_않는다() {
         h.step();
         found
     };
-    for name in ["설정", "작게 접기"] {
+    for name in ["설정", "작게 접기", "개발"] {
         let at = h.get_by_label(name).rect().center();
         assert!(!drags(&mut h, at, 0.0), "{name}");
     }
-    assert!(drags(&mut h, pos2(200.0, 24.0), 30.0));
+    assert!(drags(&mut h, pos2(600.0, 24.0), 30.0));
 }
 
 fn press(h: &mut Harness<'_>, label: &str) {
@@ -162,62 +191,148 @@ fn press(h: &mut Harness<'_>, label: &str) {
     h.run();
 }
 
+fn escape(h: &mut Harness<'_>) {
+    h.key_press(eframe::egui::Key::Escape);
+    h.run();
+}
+
+/// 이름 뒤의 값은 조금씩 바뀔 수 있어 앞부분으로 찾는다.
+fn tile<'a>(h: &'a Harness<'_>, name: &'a str) -> egui_kittest::Node<'a> {
+    h.get_all_by_label_contains(name).find(|n| n.accesskit_node().label().is_some_and(|l| l.contains('%'))).unwrap()
+}
+
 #[test]
-fn 줄을_열어_한_번_더_확인한_뒤에만_종료한다() {
+fn 많이_쓰는_것이_큰_조각이고_누르면_옆에_열린다() {
     let (data, seen) = (data(), RefCell::new(Seen::default()));
     let mut h = big(&data, &seen);
-    press(&mut h, "shop api");
-    assert!(seen.borrow().view.open.is_some());
-    press(&mut h, "종료");
+    let area = |h: &Harness<'_>, name| tile(h, name).rect().area();
+    assert!(area(&h, "Browser ") > area(&h, "cart ") * 2.0);
+    // 이름을 모르는 CPU도 숨기지 않는다.
+    assert!(area(&h, "금방 꺼진 것들 ") > 1000.0);
+    tile(&h, "cart ").click();
+    h.run();
+    assert_eq!(seen.borrow().view.open, Some(Open::Unit(Unit::Place("shop/cart-0a1b2c".into()))));
+    // 단위 안의 묶음을 열었다가 돌아온다.
+    press(&mut h, "shop/cart-0a1b2c api 열기");
+    assert_eq!(seen.borrow().view.open, Some(Open::Item(key(Kind::Dev, "shop/cart-0a1b2c", "api"))));
+    press(&mut h, "뒤로");
+    assert!(matches!(seen.borrow().view.open, Some(Open::Unit(_))));
+    escape(&mut h);
+    assert_eq!(seen.borrow().view.open, None);
+    press(&mut h, "메모리");
+    assert_eq!(seen.borrow().view.by, By::Mem);
+    assert!(h.query_by_label("Browser 6.0GB").is_some());
+}
+
+#[test]
+fn 드라이브는_남은_공간과_전체_크기를_함께_보인다() {
+    let (data, seen) = (data(), RefCell::new(Seen::default()));
+    let h = big(&data, &seen);
+    h.get_by_label("C: 4GB 남음 / 500GB");
+    h.get_by_label("D: 900GB 남음 / 2.0TB");
+}
+
+#[test]
+fn 한_번_더_확인한_뒤에만_끄고_클로드_세션은_남긴다() {
+    let (data, seen) = (data(), RefCell::new(Seen::default()));
+    let mut h = big(&data, &seen);
+    press(&mut h, "개발");
+    press(&mut h, "cart 끄기");
     assert!(seen.borrow().ended.is_empty());
     press(&mut h, "취소");
-    press(&mut h, "종료");
-    press(&mut h, "강제 종료");
+    press(&mut h, "끄기");
+    press(&mut h, "바로 끄기");
+    // 같은 worktree의 클로드 세션(pid 102)은 들어가지 않는다.
     assert_eq!(seen.borrow().ended, [ProcId { pid: 103, created: 7 }]);
 }
 
 #[test]
-fn 클로드_세션과_시스템에는_종료_단추가_없다() {
+fn 클로드와_시스템과_은행_프로그램에는_끄기_단추가_없다() {
     let (data, seen) = (data(), RefCell::new(Seen::default()));
     let mut h = big(&data, &seen);
-    for name in ["claude", "Windows"] {
+    press(&mut h, "전체");
+    for name in ["shop/cart-0a1b2c 클로드 세션", "Windows", "은행 보안 프로그램 IPinside"] {
         press(&mut h, name);
-        assert_eq!(seen.borrow().view.open.as_ref().map(Key::title).as_deref(), Some(name));
-        assert!(h.query_by_label("종료").is_none(), "{name}");
+        assert!(seen.borrow().view.open.is_some(), "{name}");
+        assert!(h.query_by_label("끄기").is_none(), "{name}");
+        press(&mut h, "닫기");
     }
+    press(&mut h, "Browser");
+    assert!(h.query_by_label("끄기").is_some());
 }
 
 #[test]
 fn 거르고_정렬한다() {
     let (data, seen) = (data(), RefCell::new(Seen::default()));
     let mut h = big(&data, &seen);
-    // 평소보다 늘어난 것이 앱보다 위에 온다.
-    assert!(h.get_by_label("shop api").rect().top() < h.get_by_label("Browser").rect().top());
-    press(&mut h, "CPU순");
-    assert_eq!(seen.borrow().view.sort, Sort::Cpu);
-    press(&mut h, "앱");
-    assert!(h.query_by_label("shop api").is_none());
-    assert!(h.query_by_label("Browser").is_some());
+    press(&mut h, "전체");
+    let above = |h: &Harness<'_>, a, b| h.get_by_label(a).rect().top() < h.get_by_label(b).rect().top();
+    assert!(above(&h, "shop/cart-0a1b2c api", "blog web Vite"));
+    assert!(above(&h, "blog redis", "blog web Vite"));
+    press(&mut h, "메모리순");
+    assert_eq!(seen.borrow().view.sort, By::Mem);
+    assert!(above(&h, "blog web Vite", "blog redis"));
+    press(&mut h, "은행 보안");
+    assert!(h.query_by_label("Browser").is_none());
+    assert!(h.query_by_label("은행 보안 프로그램 IPinside").is_some());
 }
 
 #[test]
-fn 자리_비움_요약은_확인하면_넘어간다() {
+fn 이름과_포트와_pid로_찾고_esc로_끝낸다() {
     let (data, seen) = (data(), RefCell::new(Seen::default()));
-    let end = data.past.unseen.as_ref().unwrap().end;
     let mut h = big(&data, &seen);
-    press(&mut h, "확인");
-    assert_eq!(seen.borrow().settings.seen, end);
+    press(&mut h, "전체");
+    for (word, found) in [("5173", "blog web Vite"), ("4242", "blog web Vite"), ("REDIS", "blog redis")] {
+        h.get_by_label("찾기").focus();
+        h.run();
+        h.get_by_label("찾기").type_text(word);
+        h.run();
+        assert_eq!(seen.borrow().view.search, word);
+        assert!(h.query_by_label(found).is_some(), "{word}");
+        assert!(h.query_by_label("Browser").is_none(), "{word}");
+        escape(&mut h);
+        assert!(seen.borrow().view.search.is_empty() && !seen.borrow().collapsed);
+        assert!(h.query_by_label("Browser").is_some());
+    }
 }
 
 #[test]
-fn 그래프를_누르면_그_시각으로_가고_돌아온다() {
+fn 자리를_비웠다_돌아오면_그동안의_일부터_보인다() {
+    let (data, seen) = (data(), RefCell::new(Seen::default()));
+    let away = data.past.unseen.unwrap();
+    let mut h = big(&data, &seen);
+    press(&mut h, "지난 일");
+    assert_eq!(seen.borrow().settings.seen, away.end);
+    assert_eq!(seen.borrow().view.period, Period::Away(away.start, away.end));
+    press(&mut h, "6시간");
+    assert_eq!(seen.borrow().view.period, Period::Last(6 * 3600));
+    // 이미 확인했어도 다시 고를 수 있다.
+    press(&mut h, "자리 비운 동안");
+    assert_eq!(seen.borrow().view.period, Period::Away(away.start, away.end));
+}
+
+#[test]
+fn 일이_많아도_프로그램마다_한_줄이다() {
     let (data, seen) = (data(), RefCell::new(Seen::default()));
     let mut h = big(&data, &seen);
+    press(&mut h, "지난 일");
+    assert_eq!(h.get_all_by_label("cart").count(), 1);
+    press(&mut h, "Lights");
+    assert_eq!(seen.borrow().view.lane, Some(Unit::App("Lights".into())));
+    press(&mut h, "Lights");
+    assert_eq!(seen.borrow().view.lane, None);
+}
+
+#[test]
+fn 그래프를_누르면_그_시각이_골라지고_esc로_풀린다() {
+    let (data, seen) = (data(), RefCell::new(Seen::default()));
+    let mut h = big(&data, &seen);
+    press(&mut h, "지난 일");
     press(&mut h, "볼 시각 고르기");
     let now = data.now.as_ref().unwrap().1;
     let at = seen.borrow().view.at.unwrap();
-    assert!((now - at - 3 * 3600).abs() < 120, "{}", now - at);
-    press(&mut h, "지금으로 돌아가기");
+    assert!((now - at - 12 * 3600).abs() < 300, "{}", now - at);
+    escape(&mut h);
     assert_eq!(seen.borrow().view.at, None);
 }
 
@@ -233,6 +348,80 @@ fn 설정을_바꾸고_접는다() {
     let s = seen.borrow();
     assert_eq!(s.settings.shape, Shape::Tall);
     assert!(!s.settings.show.contains(&Metric::Gpu) && s.settings.through && s.collapsed);
+}
+
+#[test]
+fn 우선순위를_낮추고_되돌린다() {
+    let (data, seen) = (data(), RefCell::new(Seen::default()));
+    let mut h = big(&data, &seen);
+    press(&mut h, "개발");
+    press(&mut h, "cart");
+    press(&mut h, "우선순위 낮추기");
+    press(&mut h, "닫기");
+    press(&mut h, "blog");
+    press(&mut h, "우선순위 되돌리기");
+    let id = |pid| ProcId { pid, created: 7 };
+    assert_eq!(seen.borrow().slowed, [(id(103), true), (id(4242), false)]);
+}
+
+#[test]
+fn 컨테이너는_한_번_더_확인한_뒤에_멈춘다() {
+    let (data, seen) = (data(), RefCell::new(Seen::default()));
+    let mut h = big(&data, &seen);
+    press(&mut h, "개발");
+    press(&mut h, "redis 멈추기");
+    assert!(seen.borrow().stopped.is_empty());
+    assert!(h.query_by_label("우선순위 낮추기").is_none());
+    press(&mut h, "멈추기");
+    assert_eq!(seen.borrow().stopped, ["abc"]);
+}
+
+#[test]
+fn 포트를_누르면_브라우저로_연다() {
+    let (data, seen) = (data(), RefCell::new(Seen::default()));
+    let mut h = big(&data, &seen);
+    press(&mut h, "개발");
+    press(&mut h, "5173 열기");
+    assert_eq!(seen.borrow().browsed, [5173]);
+    assert!(seen.borrow().view.open.is_none());
+}
+
+#[test]
+fn 작은_창에서도_모든_탭이_그려진다() {
+    let (data, seen) = (data(), RefCell::new(Seen::default()));
+    for size in [vec2(420.0, 300.0), vec2(1900.0, 1200.0)] {
+        let mut h = sized(&data, &seen, size);
+        for tab in [Tab::Past, Tab::Dev, Tab::All, Tab::Now] {
+            seen.borrow_mut().view.tab = tab;
+            h.run();
+        }
+    }
+}
+
+#[test]
+fn 줄을_열어_둔_동안에는_순서가_바뀌지_않는다() {
+    let (before, mut after, seen) = (data(), data(), RefCell::new(Seen::default()));
+    let (at, t, frame) = after.now.take().unwrap();
+    let mut frame = Frame::clone(&frame);
+    frame.rows.iter_mut().find(|r| r.usage.key.name == "web Vite").unwrap().usage.cpu = 90.0;
+    after.now = Some((at, t, Arc::new(frame)));
+    let first = |h: &Harness<'_>| {
+        h.get_by_label("shop/cart-0a1b2c api").rect().top() < h.get_by_label("blog web Vite").rect().top()
+    };
+    let mut h = big(&before, &seen);
+    press(&mut h, "전체");
+    press(&mut h, "shop/cart-0a1b2c api");
+    assert!(first(&h));
+    drop(h);
+    let mut h = big(&after, &seen);
+    h.run();
+    assert!(first(&h));
+    press(&mut h, "닫기");
+    // 고르는 중이 아니게 마우스를 치운다.
+    h.hover_at(pos2(700.0, 24.0));
+    h.run();
+    h.run();
+    assert!(!first(&h));
 }
 
 #[test]
@@ -255,135 +444,4 @@ fn 접힌_창은_모양마다_누르면_펼쳐진다() {
         drop(h);
         assert!(clicked.into_inner(), "{shape:?}");
     }
-}
-
-#[test]
-fn 은행_보안_프로그램을_모으고_반복해서_켜지는_것을_알린다() {
-    let mut data = data();
-    let (at, t, frame) = data.now.take().unwrap();
-    let mut frame = Frame::clone(&frame);
-    frame.rows.push(row(key(Kind::App, moonlet::bank::PLACE, "IPinside"), 0.1, GB / 100, 100.0));
-    data.now = Some((at, t, Arc::new(frame)));
-    let mut past = Past::clone(&data.past);
-    past.unseen = None;
-    past.events = vec![Event {
-        item: Some(key(Kind::App, "", "Lights")),
-        what: What::Relaunched,
-        start: t - 900,
-        end: None,
-        usual_hi: None,
-        first: 30.0,
-        peak: 30.0,
-        who: Some("Helper".into()),
-    }];
-    data.past = Arc::new(past);
-    let seen = RefCell::new(Seen::default());
-    let mut h = big(&data, &seen);
-    h.run();
-    h.get_by_label("Lights: Helper 프로그램이 바로 꺼지고 다시 켜지기를 반복함(1분에 약 30번)");
-    h.get_by_label("은행 보안 프로그램 IPinside").click();
-    h.run();
-    assert_eq!(seen.borrow().view.open, Some(key(Kind::App, moonlet::bank::PLACE, "IPinside")));
-}
-
-/// 쉬는 서버 하나와 컨테이너 하나를 더한 화면.
-fn more_data() -> Data {
-    let mut data = data();
-    let (at, t, frame) = data.now.take().unwrap();
-    let mut frame = Frame::clone(&frame);
-    let mut idle = row(key(Kind::Dev, "blog", "web Vite"), 0.0, GB, 2000.0);
-    idle.procs[0].id.pid = 4242;
-    idle.procs[0].priority = 6;
-    idle.more = More { ports: vec![5173], started: Some(t - 9000), quiet: Some(t - 7200), containers: Vec::new() };
-    let mut redis = row(key(Kind::Docker, "blog", "redis"), 0.5, GB / 50, 100.0);
-    redis.more = More { ports: vec![6379], started: Some(t - 600), quiet: None, containers: vec!["abc".into()] };
-    frame.rows.extend([idle, redis]);
-    data.now = Some((at, t, Arc::new(frame)));
-    data.inside = Some(Arc::new((
-        key(Kind::Docker, "blog", "redis"),
-        Some(vec![moonlet::docker::Inner { name: "redis-server".into(), mem: GB / 60 }]),
-    )));
-    let mut past = Past::clone(&data.past);
-    past.docker = true;
-    past.drives = vec![
-        moonlet::drive::Drive { name: "C:".into(), free: 4 * GB, total: 500 * GB },
-        moonlet::drive::Drive { name: "D:".into(), free: 900 * GB, total: 2000 * GB },
-    ];
-    data.past = Arc::new(past);
-    data
-}
-
-#[test]
-fn 이름과_포트와_pid로_찾고_esc로_끝낸다() {
-    let (data, seen) = (more_data(), RefCell::new(Seen::default()));
-    let mut h = big(&data, &seen);
-    for (word, found) in [("5173", "blog web Vite"), ("4242", "blog web Vite"), ("REDIS", "blog redis")] {
-        h.get_by_label("찾기").focus();
-        h.run();
-        h.get_by_label("찾기").type_text(word);
-        h.run();
-        assert_eq!(seen.borrow().view.search, word);
-        assert!(h.query_by_label(found).is_some(), "{word}");
-        assert!(h.query_by_label("Browser").is_none(), "{word}");
-        h.key_press(eframe::egui::Key::Escape);
-        h.run();
-        assert!(seen.borrow().view.search.is_empty() && !seen.borrow().collapsed);
-        assert!(h.query_by_label("Browser").is_some());
-    }
-}
-
-#[test]
-fn 쉬는_작업만_모은다() {
-    let (data, seen) = (more_data(), RefCell::new(Seen::default()));
-    let mut h = big(&data, &seen);
-    press(&mut h, "쉬는 작업");
-    assert!(h.query_by_label("blog web Vite").is_some());
-    assert!(h.query_by_label("shop api").is_none() && h.query_by_label("blog redis").is_none());
-}
-
-#[test]
-fn 우선순위를_낮추고_되돌린다() {
-    let (data, seen) = (more_data(), RefCell::new(Seen::default()));
-    let mut h = big(&data, &seen);
-    press(&mut h, "shop api");
-    press(&mut h, "우선순위 낮추기");
-    press(&mut h, "blog web Vite");
-    press(&mut h, "우선순위 되돌리기");
-    let id = |pid| ProcId { pid, created: 7 };
-    assert_eq!(seen.borrow().slowed, [(id(103), true), (id(4242), false)]);
-}
-
-#[test]
-fn 컨테이너는_한_번_더_확인한_뒤에_멈춘다() {
-    let (data, seen) = (more_data(), RefCell::new(Seen::default()));
-    let mut h = big(&data, &seen);
-    press(&mut h, "blog redis");
-    assert!(h.query_by_label("우선순위 낮추기").is_none());
-    press(&mut h, "컨테이너 멈추기");
-    assert!(seen.borrow().stopped.is_empty());
-    press(&mut h, "멈추기");
-    assert_eq!(seen.borrow().stopped, ["abc"]);
-}
-
-#[test]
-fn 줄을_펼친_동안에는_순서가_바뀌지_않는다() {
-    let (before, mut after, seen) = (more_data(), more_data(), RefCell::new(Seen::default()));
-    let (at, t, frame) = after.now.take().unwrap();
-    let mut frame = Frame::clone(&frame);
-    frame.rows.iter_mut().find(|r| r.usage.key.place == "blog").unwrap().usage.cpu = 90.0;
-    after.now = Some((at, t, Arc::new(frame)));
-    let shop_first =
-        |h: &Harness<'_>| h.get_by_label("shop api").rect().top() < h.get_by_label("blog web Vite").rect().top();
-
-    let mut h = big(&before, &seen);
-    press(&mut h, "CPU순");
-    press(&mut h, "shop api");
-    assert!(shop_first(&h));
-    drop(h);
-    let mut h = big(&after, &seen);
-    h.run();
-    assert!(shop_first(&h));
-    press(&mut h, "shop api");
-    h.run();
-    assert!(!shop_first(&h));
 }

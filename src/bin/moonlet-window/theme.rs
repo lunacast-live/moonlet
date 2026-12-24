@@ -21,6 +21,15 @@ pub const LINE: Color32 = Color32::from_rgb(49, 51, 54);
 pub const SOFT: Color32 = Color32::from_rgb(37, 39, 42);
 /// 평소 범위.
 pub const BAND: Color32 = Color32::from_rgb(66, 68, 72);
+/// 막대의 빈 부분과 그래프 바닥.
+pub const DEEP: Color32 = Color32::from_rgb(15, 16, 18);
+/// 클로드 세션이 쓰는 메모리. 서버가 쓰는 것과 나눠 보인다.
+pub const AGENT: Color32 = Color32::from_rgb(93, 127, 184);
+/// 밝은 바탕 위의 글자.
+pub const DARK: Color32 = BACK;
+
+/// 칸 사이.
+pub const GAP: f32 = 12.0;
 
 #[derive(Clone, Copy)]
 pub enum Weight {
@@ -190,6 +199,75 @@ pub fn chip(ui: &mut Ui, label: &str, on: bool) -> Response {
     let color = if on || r.hovered() { INK } else { DIM };
     text(ui.painter(), rect.center(), Side::Center, label, f, color);
     r.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// 여러 줄로 접히는 글. `rows`줄을 넘으면 끝을 줄인다. 왼쪽 위에서 시작하고 높이를 돌려준다.
+pub fn wrap(p: &Painter, at: Pos2, s: &str, font: FontId, color: Color32, width: f32, rows: usize) -> f32 {
+    let mut job = LayoutJob::single_section(s.to_owned(), TextFormat::simple(font, color));
+    job.wrap.max_width = width;
+    job.wrap.max_rows = rows;
+    let galley = p.layout_job(job);
+    let height = galley.size().y;
+    p.galley(at, galley, color);
+    height
+}
+
+/// 얼마나 찼는지 보이는 막대. `part`는 0에서 1 사이다.
+pub fn gauge(p: &Painter, rect: Rect, part: f64, color: Color32) {
+    let round = rect.height() / 2.0;
+    p.rect_filled(rect, round, DEEP);
+    let width = (part.clamp(0.0, 1.0) as f32 * rect.width()).max(rect.height());
+    p.rect_filled(rect.with_max_x(rect.left() + width), round, color);
+}
+
+/// 폭을 똑같이 나눈 칸.
+pub fn cells(rect: Rect, n: usize) -> impl Iterator<Item = Rect> {
+    let w = (rect.width() - GAP * (n.max(1) - 1) as f32) / n.max(1) as f32;
+    (0..n)
+        .map(move |i| Rect::from_min_size(pos2(rect.left() + (w + GAP) * i as f32, rect.top()), vec2(w, rect.height())))
+}
+
+/// 이어 붙인 단추 가운데 하나를 고른다. 차지한 폭을 돌려준다.
+pub fn choose<T: Copy + PartialEq>(ui: &mut Ui, at: Pos2, height: f32, all: &[(T, &str)], now: &mut T) {
+    let f = font(14.0, Medium);
+    let widths: Vec<f32> = all.iter().map(|(_, s)| wide(ui.painter(), s, &f) + 28.0).collect();
+    let whole = Rect::from_min_size(at, vec2(choose_width(ui, all), height));
+    ui.painter().rect_filled(whole, 10.0, SOFT);
+    let mut x = at.x + 3.0;
+    for ((value, name), w) in all.iter().zip(widths) {
+        let rect = Rect::from_min_size(pos2(x, at.y + 3.0), vec2(w, height - 6.0));
+        let r = press(ui, rect, name);
+        let on = *value == *now;
+        if on {
+            ui.painter().rect_filled(rect, 8.0, BAND);
+        }
+        text(ui.painter(), rect.center(), Side::Center, name, f.clone(), if on || r.hovered() { INK } else { DIM });
+        if r.clicked() {
+            *now = *value;
+        }
+        x += w;
+    }
+}
+
+/// `choose`가 차지할 폭.
+pub fn choose_width<T>(ui: &Ui, all: &[(T, &str)]) -> f32 {
+    all.iter().map(|(_, s)| wide(ui.painter(), s, &font(14.0, Medium)) + 28.0).sum::<f32>() + 6.0
+}
+
+/// 이미 자리를 정한 곳을 누를 수 있게 한다. `name`은 화면을 읽어 주는 프로그램과 시험이 쓴다.
+pub fn press(ui: &Ui, rect: Rect, name: &str) -> Response {
+    let r = ui.interact(rect, ui.scope_id().with(("press", name)), Sense::click());
+    r.widget_info(|| WidgetInfo::labeled(Role::Button, true, name));
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// 배경이 있는 단추.
+pub fn button(ui: &Ui, rect: Rect, name: &str, label: &str, back: Color32, ink: Color32) -> Response {
+    let r = press(ui, rect, name);
+    let back = if r.hovered() || r.has_focus() { back.lerp_to_gamma(INK, 0.15) } else { back };
+    ui.painter().rect_filled(rect, 9.0, back);
+    text(ui.painter(), rect.center(), Side::Center, label, font(14.0, Bold), ink);
+    r
 }
 
 /// 폭을 모두 쓰는 한 줄.

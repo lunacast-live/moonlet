@@ -2,12 +2,14 @@
 #![windows_subsystem = "windows"]
 
 mod feed;
+mod icon;
 mod panel;
 mod platform;
 mod settings;
 #[cfg(test)]
 mod tests;
 mod theme;
+mod unit;
 mod widget;
 
 use std::sync::Arc;
@@ -297,6 +299,7 @@ impl eframe::App for App {
                     });
                 }
                 Some(Act::Stop(name, ids)) => self.stop(&ctx, name, ids),
+                Some(Act::Browse(port)) => platform::browse(port),
                 None if ctx.input(|i| i.key_pressed(egui::Key::Escape)) => self.fold(&ctx, false),
                 None => {}
             }

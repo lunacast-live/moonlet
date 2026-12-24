@@ -49,7 +49,7 @@ impl Look {
         if open.len() > MAX_WHY {
             notes.push(format!("그 밖에 {}건", open.len() - MAX_WHY));
         }
-        if let Some(n) = data.past.unseen.as_ref().map(|a| a.events.len()).filter(|n| *n > 0) {
+        if let Some(n) = data.past.unseen.as_ref().map(|a| a.count).filter(|n| *n > 0) {
             notes.push(format!("자리 비운 동안 {n}건"));
         }
         if stale {

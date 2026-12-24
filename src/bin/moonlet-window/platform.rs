@@ -15,7 +15,7 @@ use windows_sys::Win32::System::Threading::{
     BELOW_NORMAL_PRIORITY_CLASS, GetPriorityClass, GetProcessTimes, NORMAL_PRIORITY_CLASS, OpenProcess,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_TERMINATE, SetPriorityClass, TerminateProcess,
 };
-use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass, ShellExecuteW};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 /// 접힌 창인가. 접힌 동안에는 작업 표시줄과 Alt+Tab에 나오지 않는다.
@@ -73,6 +73,15 @@ impl Window {
             ShowWindow(self.0, SW_SHOWNA);
         }
     }
+}
+
+/// 이 PC에서 열린 포트를 기본 브라우저로 연다.
+pub fn browse(port: u16) {
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let (verb, url) = (wide("open"), wide(&format!("http://localhost:{port}/")));
+    let none = std::ptr::null;
+    // SAFETY: 0으로 끝나는 문자열을 넘기고, 나머지는 비워도 되는 값이다.
+    unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), url.as_ptr(), none(), none(), SW_SHOWNORMAL) };
 }
 
 /// 주 모니터의 작업 영역.
