@@ -7,11 +7,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use eframe::egui;
+use moonlet::docker::{self, Inner};
+use moonlet::drive::{self, Drive};
 use moonlet::group::{self, Grouper, Key, Kind, Usage};
 use moonlet::pdh::{Counters, Rates};
+use moonlet::port;
 use moonlet::record;
 use moonlet::sample::{ProcId, Sampler, Totals};
-use moonlet::store::{self, Baseline, Event, Live, Range, Store, mb};
+use moonlet::store::{self, Baseline, Event, Live, More, Range, Store, mb};
 use moonlet::usual::{self, Usual};
 
 const TICK: Duration = Duration::from_secs(2);
@@ -41,6 +44,10 @@ pub struct Child {
     pub name: String,
     pub cpu: f64,
     pub mem: u64,
+    pub gpu: f64,
+    pub vram: u64,
+    pub ports: Vec<u16>,
+    pub priority: i32,
 }
 
 #[derive(Clone, Debug)]
@@ -49,6 +56,8 @@ pub struct Row {
     pub usual: Option<Baseline>,
     /// 지난 시각의 기록에는 없다.
     pub procs: Vec<Child>,
+    /// 지난 시각에는 비어 있다.
+    pub more: More,
 }
 
 #[derive(Clone, Default, Debug)]
@@ -95,13 +104,19 @@ pub struct Past {
     pub detail: Option<(Key, Vec<Point>)>,
     /// 전체 CPU(%)와 메모리(%)의 평소 범위.
     pub usual: Option<(Range, Range)>,
+    /// 드라이브에 지금 남은 공간.
+    pub drives: Vec<Drive>,
 }
+
+/// 열어 둔 컨테이너와 그 안의 프로세스. 읽지 못했으면 안쪽이 `None`이다.
+pub type Inside = (Key, Option<Vec<Inner>>);
 
 #[derive(Clone, Default)]
 pub struct Data {
     /// 읽은 시각과 값. 오래됐으면 화면이 「멈춤」으로 보여 준다.
     pub now: Option<(Instant, i64, Arc<Frame>)>,
     pub past: Arc<Past>,
+    pub inside: Option<Arc<Inside>>,
 }
 
 pub struct Feed {
@@ -113,8 +128,21 @@ impl Feed {
     pub fn start(ctx: egui::Context, want: Want) -> Result<Self> {
         let shared = Arc::<Mutex<Data>>::default();
         let (ask, asked) = channel();
+        // 도커가 답하지 않아도 숫자가 멈추지 않게 따로 읽는다.
+        let (look, looked) = channel::<(Key, Vec<String>)>();
+        let (c, out) = (ctx.clone(), shared.clone());
+        std::thread::Builder::new().name("inside".into()).spawn(move || {
+            while let Ok(first) = looked.recv() {
+                let (key, ids) = looked.try_iter().last().unwrap_or(first);
+                let found = docker::inside(&ids).ok();
+                if let Ok(mut d) = out.lock() {
+                    d.inside = Some(Arc::new((key, found)));
+                }
+                c.request_repaint();
+            }
+        })?;
         let out = shared.clone();
-        std::thread::Builder::new().name("feed".into()).spawn(move || run(&ctx, &out, &asked, want))?;
+        std::thread::Builder::new().name("feed".into()).spawn(move || run(&ctx, &out, &asked, want, &look))?;
         Ok(Self { shared, ask })
     }
 
@@ -127,7 +155,9 @@ impl Feed {
     }
 }
 
-fn run(ctx: &egui::Context, out: &Mutex<Data>, asked: &Receiver<Want>, mut want: Want) {
+fn run(
+    ctx: &egui::Context, out: &Mutex<Data>, asked: &Receiver<Want>, mut want: Want, look: &Sender<(Key, Vec<String>)>,
+) {
     let mut now = Now::default();
     let mut book = Book::default();
     let mut next = Instant::now();
@@ -154,6 +184,10 @@ fn run(ctx: &egui::Context, out: &Mutex<Data>, asked: &Receiver<Want>, mut want:
                 book.store = None;
                 Past { error: Some(format!("{e:#}")), ..Past::default() }
             }));
+            let open = want.open.as_ref().filter(|k| want.big && want.at.is_none() && k.kind == Kind::Docker);
+            if let Some((key, m)) = open.and_then(|k| Some((k, book.more.get(k)?))) {
+                let _ = look.send((key.clone(), m.containers.clone()));
+            }
         }
         if tick {
             now.read(&book);
@@ -175,6 +209,8 @@ struct Now {
     grouper: Grouper,
     counters: Option<Counters>,
     rates: Rates,
+    ports: HashMap<u32, Vec<u16>>,
+    ticks: u32,
     last: Option<(Instant, i64, Arc<Frame>)>,
 }
 
@@ -197,16 +233,40 @@ impl Now {
         let Ok(keys) = self.grouper.keys(&sample.procs) else {
             return;
         };
-        let mut usages = group::sum(&sample.procs, &keys);
+        // 포트는 자주 바뀌지 않는다.
+        if self.ticks.is_multiple_of(3) {
+            self.ports = port::listening().unwrap_or_default();
+        }
+        self.ticks = self.ticks.wrapping_add(1);
+        let mut more = group::more(&sample.procs, &keys, &self.ports);
+        for (key, known) in &book.more {
+            if key.kind == Kind::Docker {
+                more.insert(key.clone(), known.clone());
+            } else if let Some(m) = more.get_mut(key) {
+                m.quiet = known.quiet;
+            }
+        }
+        let mut usages = group::sum(&sample.procs, &keys, &self.rates.gpus);
         record::merge(&mut usages, &book.containers);
         let mut procs: HashMap<&Key, Vec<Child>> = HashMap::new();
         for (p, k) in sample.procs.iter().zip(&keys) {
-            let child = Child { id: p.id, name: p.name.clone(), cpu: p.cpu, mem: p.mem };
+            let (gpu, vram) = self.rates.gpus.of(std::iter::once(p.id.pid));
+            let child = Child {
+                id: p.id,
+                name: p.name.clone(),
+                cpu: p.cpu,
+                mem: p.mem,
+                gpu,
+                vram,
+                ports: self.ports.get(&p.id.pid).cloned().unwrap_or_default(),
+                priority: p.priority,
+            };
             procs.entry(k).or_default().push(child);
         }
         let rows = usages.into_iter().map(|u| Row {
             usual: book.usual.of(&u.key),
             procs: procs.remove(&u.key).unwrap_or_default(),
+            more: more.remove(&u.key).unwrap_or_default(),
             usage: u,
         });
         let frame = Frame { rows: rows.collect(), totals: sample.totals.clone(), rates: self.rates.clone() };
@@ -221,6 +281,7 @@ struct Book {
     usual: Usual,
     total: Option<(Range, Range)>,
     containers: Vec<Usage>,
+    more: HashMap<Key, More>,
 }
 
 impl Book {
@@ -241,6 +302,12 @@ impl Book {
         let recording = t - live.t <= STALE_SECS;
         self.containers = if recording { containers(&live) } else { Vec::new() };
 
+        self.more = if recording {
+            live.items.iter().map(|i| (i.usage.key.clone(), i.more.clone())).collect()
+        } else {
+            HashMap::new()
+        };
+
         let mut out = Past { recording, docker: live.docker, usual: self.total, ..Past::default() };
         out.hour = points(store, t - 3600, 60)?;
         let since = t - DAY;
@@ -250,6 +317,7 @@ impl Book {
             out.events = store.events(t, t)?.into_iter().filter(|e| e.end.is_none()).collect();
             return Ok(out);
         }
+        out.drives = drive::drives();
         out.events = store.events(since, t)?;
         let from = t - want.span;
         out.points = points(store, from, step(want.span))?;
@@ -270,13 +338,13 @@ impl Book {
         let mem_total = store.live()?.map_or(0, |l| l.mem_total);
         let mut out = store.db.query_row("SELECT cpu, mem, gpu, disk, net FROM total WHERE t = ?", [t], |r| {
             Ok(Frame {
-                totals: Totals { cpu: r.get(0)?, mem_used: bytes(r.get(1)?), mem_total },
-                rates: Rates { gpu: r.get(2)?, disk: r.get(3)?, net: r.get(4)?, disk_name: String::new() },
+                totals: Totals { cpu: r.get(0)?, mem_used: bytes(r.get(1)?), mem_total, ..Totals::default() },
+                rates: Rates { gpu: r.get(2)?, disk: r.get(3)?, net: r.get(4)?, ..Rates::default() },
                 rows: Vec::new(),
             })
         })?;
         let mut q = store.db.prepare_cached(
-            "SELECT kind, place, name, cpu, mem, io, net, procs FROM usage JOIN item ON id = item WHERE t = ?",
+            "SELECT kind, place, name, cpu, mem, io, net, procs, gpu, vram FROM usage JOIN item ON id = item WHERE t = ?",
         )?;
         let rows = q.query_map([t], |r| {
             Ok(Usage {
@@ -286,11 +354,13 @@ impl Book {
                 io: r.get(5)?,
                 net: r.get(6)?,
                 procs: r.get(7)?,
+                gpu: r.get(8)?,
+                vram: bytes(r.get(9)?),
             })
         })?;
         for usage in rows {
             let usage = usage?;
-            out.rows.push(Row { usual: self.usual.of(&usage.key), usage, procs: Vec::new() });
+            out.rows.push(Row { usual: self.usual.of(&usage.key), usage, procs: Vec::new(), more: More::default() });
         }
         Ok(Some(out))
     }

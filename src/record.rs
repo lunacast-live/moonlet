@@ -9,8 +9,10 @@ use crate::away::Away;
 use crate::churn::Churn;
 use crate::detect::Detector;
 use crate::docker;
+use crate::drive;
 use crate::group::{self, DOCKER_SELF, Grouper, Key, Kind, Usage};
 use crate::pdh::{Counters, Rates};
+use crate::port;
 use crate::sample::{Sampler, Totals};
 use crate::store::{self, Live, LiveItem, Minute, Store, TotalMinute, mb};
 use crate::usual::Usual;
@@ -72,6 +74,7 @@ pub fn run() -> Result<()> {
     let mut away = Away::default();
     let mut churn = Churn::default();
     let me = std::process::id();
+    let mut drives = drive::drives();
 
     for n in 0u64.. {
         let began = Instant::now();
@@ -88,6 +91,8 @@ pub fn run() -> Result<()> {
                 }
             }
             minute_at = t / 60;
+            drives = drive::drives();
+            detector.space(&mut store, t, &drives)?;
             if learned.elapsed() > Duration::from_secs(1800) {
                 usual = Usual::learn(&store)?;
                 store.prune()?;
@@ -116,7 +121,7 @@ pub fn run() -> Result<()> {
         };
         let keys = grouper.keys(&sample.procs)?;
         churn.step(&mut store, t, &sample.procs, &keys)?;
-        let mut usages = group::sum(&sample.procs, &keys);
+        let mut usages = group::sum(&sample.procs, &keys, &rates.gpus);
         let snapshot = containers.lock().map(|s| s.clone()).unwrap_or_default();
         let docker_on = snapshot.fresh();
         if docker_on {
@@ -146,6 +151,15 @@ pub fn run() -> Result<()> {
             }
             let (totals, mut items) = average(recent.iter().rev().take(LIVE_EVERY as usize));
             items.sort_by(|a, b| b.cpu.total_cmp(&a.cpu));
+            // 못 읽어도 나머지는 남긴다.
+            let ports = port::listening().unwrap_or_default();
+            let mut more = group::more(&sample.procs, &keys, &ports);
+            if docker_on {
+                more.extend(snapshot.more);
+            }
+            for (key, m) in more.iter_mut().filter(|(k, _)| k.kind == Kind::Dev) {
+                m.quiet = store.quiet_since(key, m.started.unwrap_or(t))?;
+            }
             store.put_live(&Live {
                 t,
                 cpu: totals.cpu,
@@ -156,7 +170,17 @@ pub fn run() -> Result<()> {
                 disk_name: rates.disk_name.clone(),
                 net: rates.net,
                 docker: docker_on,
-                items: items.into_iter().map(|u| LiveItem { usual: usual.of(&u.key), usage: u }).collect(),
+                commit_used: totals.commit_used,
+                commit_total: totals.commit_total,
+                drives: drives.clone(),
+                items: items
+                    .into_iter()
+                    .map(|u| LiveItem {
+                        usual: usual.of(&u.key),
+                        more: more.remove(&u.key).unwrap_or_default(),
+                        usage: u,
+                    })
+                    .collect(),
             })?;
         }
         std::thread::sleep(TICK.saturating_sub(began.elapsed()));
@@ -184,13 +208,16 @@ fn average<'a>(frames: impl Iterator<Item = &'a Frame>) -> (Totals, Vec<Usage>) 
         totals.cpu += f.totals.cpu / n;
         totals.mem_used += (f.totals.mem_used as f64 / n) as u64;
         totals.mem_total = f.totals.mem_total;
+        totals.commit_used += (f.totals.commit_used as f64 / n) as u64;
+        totals.commit_total = f.totals.commit_total;
         for u in &f.usages {
-            let (sum, count) = items
-                .entry(&u.key)
-                .or_insert_with(|| (Usage { cpu: 0.0, mem: 0, io: 0.0, net: 0.0, procs: 0, key: u.key.clone() }, 0));
+            let (sum, count) =
+                items.entry(&u.key).or_insert_with(|| (Usage { key: u.key.clone(), ..Default::default() }, 0));
             sum.cpu += u.cpu / n;
             sum.io += u.io / n;
             sum.net += u.net / n;
+            sum.gpu += u.gpu / n;
+            sum.vram += u.vram;
             sum.mem += u.mem;
             sum.procs = sum.procs.max(u.procs);
             *count += 1;
@@ -198,6 +225,7 @@ fn average<'a>(frames: impl Iterator<Item = &'a Frame>) -> (Totals, Vec<Usage>) 
     }
     let items = items.into_values().map(|(mut u, c)| {
         u.mem /= c.max(1);
+        u.vram /= c.max(1);
         u
     });
     (totals, items.collect())
@@ -254,6 +282,8 @@ impl Accumulator {
             m.mem_max = m.mem_max.max(mb(u.mem));
             m.io += u.io;
             m.net += u.net;
+            m.gpu += u.gpu;
+            m.vram += mb(u.vram);
             m.procs = m.procs.max(u.procs);
         }
     }
@@ -269,10 +299,11 @@ impl Accumulator {
         }
         // CPU와 I/O는 1분 전체로 나눠 합계가 맞게 하고, 메모리는 켜져 있던 동안의 평균으로 둔다.
         let items = self.items.into_iter().map(|(k, (mut m, seen))| {
-            for v in [&mut m.cpu, &mut m.io, &mut m.net] {
+            for v in [&mut m.cpu, &mut m.io, &mut m.net, &mut m.gpu] {
                 *v /= n;
             }
             m.mem /= seen as f64;
+            m.vram /= seen as f64;
             (k, m)
         });
         Some((s, items.collect()))

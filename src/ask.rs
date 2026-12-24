@@ -8,12 +8,14 @@ use jiff::{Timestamp, ToSpan, ZonedDateTime, civil};
 use rusqlite::params;
 
 use crate::bank;
-use crate::group::{Key, Kind};
-use crate::store::{self, Baseline, Event, Live, LiveItem, Store, What, mb};
+use crate::group::{DOCKER_SELF, Key, Kind, Usage};
+use crate::store::{self, Baseline, Event, Live, LiveItem, More, Store, What, mb};
 use crate::usual::Usual;
 
 /// 기록이 이보다 늦으면 지금 값이라고 하지 않는다.
 const STALE_SECS: i64 = 60;
+/// 이만큼 일하지 않은 개발 작업은 안 쓰는 것일 수 있다고 알려 준다.
+pub const QUIET_SECS: i64 = 3600;
 /// 초당 이만큼 읽고 쓰면 함께 알려 준다.
 pub const BUSY_IO: f64 = 5.0 * 1_048_576.0;
 
@@ -39,6 +41,17 @@ pub fn now() -> Result<String> {
         size(live.net)
     )?;
     writeln!(out, "남은 여유: CPU {:.0}%, 메모리 {:.1}GB", 100.0 - live.cpu, total - used)?;
+    if !live.drives.is_empty() {
+        let all = live
+            .drives
+            .iter()
+            .map(|d| format!("{} {}{}", d.name, room(d.free), if d.low() { "(거의 참)" } else { "" }));
+        writeln!(out, "드라이브에 남은 공간: {}", all.collect::<Vec<_>>().join(", "))?;
+    }
+    if live.commit_total > 0 {
+        let (used, all) = (mb(live.commit_used) / 1024.0, mb(live.commit_total) / 1024.0);
+        writeln!(out, "프로그램들이 예약한 메모리: {used:.0}/{all:.0}GB(한도가 차면 새 프로그램이 실패합니다)")?;
+    }
     if !live.docker {
         writeln!(out, "도커는 꺼져 있거나 응답하지 않습니다.")?;
     }
@@ -67,12 +80,24 @@ pub fn now() -> Result<String> {
     if !reading.is_empty() {
         list(&mut out, "많이 읽고 쓰는 것", reading, |i| i.usage.io)?;
     }
+    let graphics: Vec<&LiveItem> = live.items.iter().filter(|i| uses_gpu(&i.usage)).collect();
+    if !graphics.is_empty() {
+        list(&mut out, "GPU를 많이 쓰는 것", graphics, |i| i.usage.gpu.max(0.1))?;
+    }
     let dev: Vec<&LiveItem> =
         live.items.iter().filter(|i| matches!(i.usage.key.kind, Kind::Dev | Kind::Docker)).collect();
     if !dev.is_empty() {
         writeln!(out, "\n실행 중인 개발 작업과 컨테이너")?;
         for i in dev {
             writeln!(out, "- {}", item(i))?;
+        }
+    }
+    let quiet: Vec<&LiveItem> = live.items.iter().filter(|i| resting(&i.more, live.t).is_some()).collect();
+    if !quiet.is_empty() {
+        let mem: f64 = quiet.iter().map(|i| mb(i.usage.mem)).sum();
+        writeln!(out, "\n한 시간 넘게 거의 일하지 않은 개발 작업(메모리 합계 {})", gb(mem))?;
+        for i in quiet {
+            writeln!(out, "- {}: 메모리 {}, {}", i.usage.key.title(), gb(mb(i.usage.mem)), facts(&i.more, live.t))?;
         }
     }
     let bank: Vec<&LiveItem> = live.items.iter().filter(|i| i.usage.key.place == bank::PLACE).collect();
@@ -88,6 +113,29 @@ pub fn now() -> Result<String> {
     }
     let known: f64 = live.items.iter().map(|i| mb(i.usage.mem)).sum::<f64>() / 1024.0;
     writeln!(out, "\n프로세스에 속하지 않는 메모리(커널, 공유, 드라이버): {:.1}GB", (used - known).max(0.0))?;
+    Ok(out)
+}
+
+/// 그 포트를 연 것. 끄지 않고 무엇인지만 알려 준다.
+pub fn port(port: u16) -> Result<String> {
+    let store = Store::read_only()?;
+    let live = store.live()?.context("아직 기록이 없습니다")?;
+    let mut out = String::new();
+    if let Some(w) = stale(&live, store::now()) {
+        writeln!(out, "{w}")?;
+    }
+    let mut found: Vec<&LiveItem> = live.items.iter().filter(|i| i.more.ports.contains(&port)).collect();
+    // 컨테이너의 포트는 도커가 대신 열어 이어 준다. 어느 컨테이너인지 알면 도커는 뺀다.
+    if found.iter().any(|i| i.usage.key.kind == Kind::Docker) {
+        found.retain(|i| i.usage.key.name != DOCKER_SELF);
+    }
+    if found.is_empty() {
+        writeln!(out, "{port} 포트를 연 것이 없습니다. 최근 10초 안에 켜졌다면 잠시 뒤에 다시 물어보세요.")?;
+    }
+    for i in found {
+        writeln!(out, "{port} 포트: {}", item(i))?;
+        writeln!(out, "- {}", facts(&i.more, live.t))?;
+    }
     Ok(out)
 }
 
@@ -255,12 +303,12 @@ pub fn history(name: &str, hours: f64) -> Result<String> {
     // 답이 60줄을 넘지 않게 묶는다.
     let step = ((until - since) / 60 / 60 + 1) * 60;
     let mut q = store.db.prepare_cached(
-        "SELECT t / ?1 * ?1, AVG(cpu), MAX(cpu_max), AVG(mem), MAX(mem_max), AVG(io), AVG(net)
+        "SELECT t / ?1 * ?1, AVG(cpu), MAX(cpu_max), AVG(mem), MAX(mem_max), AVG(io), AVG(net), AVG(gpu), AVG(vram)
          FROM usage WHERE item = ?2 AND t >= ?3 GROUP BY 1 ORDER BY 1",
     )?;
     let mut rows = q.query(params![step, id, since])?;
     let mut out = format!(
-        "{} ({}분 단위)\n시각 | CPU 평균/최고 | 메모리 평균/최고 | 디스크 I/O | 네트워크\n",
+        "{} ({}분 단위)\n시각 | CPU 평균/최고 | 메모리 평균/최고 | 디스크 I/O | 네트워크 | GPU | GPU 메모리\n",
         key.title(),
         step / 60
     );
@@ -273,14 +321,16 @@ pub fn history(name: &str, hours: f64) -> Result<String> {
         last = Some(t);
         writeln!(
             out,
-            "{} | {:.1}/{:.0}% | {}/{} | {}/s | {}/s",
+            "{} | {:.1}/{:.0}% | {}/{} | {}/s | {}/s | {} | {}",
             clock(t),
             r.get::<_, f64>(1)?,
             r.get::<_, f64>(2)?,
             gb(r.get(3)?),
             gb(r.get(4)?),
             size(r.get(5)?),
-            size(r.get(6)?)
+            size(r.get(6)?),
+            pct(r.get(7)?),
+            gb(r.get(8)?)
         )?;
     }
     if last.is_none() {
@@ -375,7 +425,7 @@ fn describe(e: &Event) -> String {
 
 /// 그 시간에 많이 쓴 것. 없으면 비어 있다.
 pub fn most(e: &Event) -> String {
-    let who = e.who.as_ref().filter(|_| e.what != What::Relaunched);
+    let who = e.who.as_ref().filter(|_| !matches!(e.what, What::Relaunched | What::Space));
     who.map(|w| format!(". 많이 쓴 것: {w}")).unwrap_or_default()
 }
 
@@ -401,6 +451,9 @@ pub fn what(e: &Event) -> String {
         ),
         What::PcCpu => format!("PC 전체: CPU 최고 {}", pct(e.peak)),
         What::PcMemory => format!("PC 전체: 메모리 최고 {}", pct(e.peak)),
+        What::Space => {
+            format!("{} 드라이브가 거의 참: 가장 적을 때 {:.1}GB 남음", e.who.as_deref().unwrap_or("어느"), e.peak)
+        }
     }
 }
 
@@ -424,10 +477,66 @@ fn item(i: &LiveItem) -> String {
     } else if u.io >= BUSY_IO {
         let _ = write!(s, ", 읽고 쓰기 {}/s", size(u.io));
     }
+    if uses_gpu(u) {
+        let _ = write!(s, ", GPU {}, GPU 메모리 {}", pct(u.gpu), gb(mb(u.vram)));
+    }
+    if matches!(u.key.kind, Kind::Dev | Kind::Docker) && !i.more.ports.is_empty() {
+        let _ = write!(s, ", {}", ports(&i.more.ports));
+    }
     match &i.usual {
         Some(b) => s + &format!(" [평소 {}]", range(b)),
         None => s,
     }
+}
+
+/// 화면을 그리느라 조금씩 쓰는 것은 뺀다.
+pub fn uses_gpu(u: &Usage) -> bool {
+    u.gpu >= 5.0 || u.vram >= 1 << 30
+}
+
+pub fn ports(all: &[u16]) -> String {
+    const FEW: usize = 4;
+    let few = all.iter().take(FEW).map(u16::to_string).collect::<Vec<_>>().join(", ");
+    if all.len() > FEW { format!("포트 {few} 외 {}개", all.len() - FEW) } else { format!("포트 {few}") }
+}
+
+/// 거의 일하지 않은 시간(초). 한 시간이 안 됐으면 없다.
+pub fn resting(m: &More, t: i64) -> Option<i64> {
+    m.quiet.map(|q| t - q).filter(|s| *s >= QUIET_SECS)
+}
+
+/// 켜진 지 얼마나 됐고 얼마나 쉬었고 어느 포트를 열었는가.
+pub fn facts(m: &More, t: i64) -> String {
+    let mut out = Vec::new();
+    if let Some(s) = m.started {
+        out.push(format!("켜진 지 {}", long(t - s)));
+    }
+    match resting(m, t) {
+        // 하루보다 앞은 찾아보지 않는다.
+        Some(s) if s >= 86_000 => out.push("하루 넘게 거의 일하지 않음".into()),
+        Some(s) => out.push(format!("{} 동안 거의 일하지 않음", long(s))),
+        None => {}
+    }
+    if !m.ports.is_empty() {
+        out.push(ports(&m.ports));
+    }
+    out.join(", ")
+}
+
+/// 긴 시간을 큰 단위로.
+pub fn long(secs: i64) -> String {
+    match secs / 60 {
+        m @ ..60 => format!("{}분", m.max(0)),
+        m @ 60..1440 if m % 60 == 0 => format!("{}시간", m / 60),
+        m @ 60..1440 => format!("{}시간 {}분", m / 60, m % 60),
+        m => format!("{}일", m / 1440),
+    }
+}
+
+/// 드라이브 크기.
+pub fn room(bytes: u64) -> String {
+    let gb = mb(bytes) / 1024.0;
+    if gb < 1000.0 { format!("{gb:.0}GB") } else { format!("{:.1}TB", gb / 1024.0) }
 }
 
 fn range(b: &Baseline) -> String {
@@ -484,6 +593,14 @@ fn parse_time(s: &str) -> Result<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 켜진_시간과_쉰_시간을_말한다() {
+        let m = More { ports: vec![3000, 5173, 1, 2, 3], started: Some(0), quiet: Some(3600), ..Default::default() };
+        assert_eq!(facts(&m, 3 * 3600), "켜진 지 3시간, 2시간 동안 거의 일하지 않음, 포트 3000, 5173, 1, 2 외 1개");
+        assert_eq!(facts(&m, 3700), "켜진 지 1시간 1분, 포트 3000, 5173, 1, 2 외 1개");
+        assert_eq!(long(200_000), "2일");
+    }
 
     #[test]
     fn 시각을_읽는다() {

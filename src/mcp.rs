@@ -25,6 +25,12 @@ struct At {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
+struct Port {
+    #[schemars(description = "포트 번호. 예: 5173")]
+    port: u16,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
 struct Name {
     #[schemars(
         description = "찾을 이름의 일부. 띄어 쓴 낱말이 모두 들어간 것을 찾는다. 예: `타입 검사`, `web Vite`, `eventhubs`"
@@ -49,11 +55,19 @@ fn answer(r: anyhow::Result<String>) -> Answer {
 #[tool_router]
 impl Moonlet {
     #[tool(
-        description = "이 PC의 지금 CPU와 메모리, 남은 여유, 평소와 다른 것, 많이 쓰는 것을 worktree와 컨테이너별로 본다. 무거운 작업이나 개발 서버를 시작하기 전에 먼저 부른다.",
+        description = "이 PC의 지금 CPU와 메모리, 남은 여유, 평소와 다른 것, 많이 쓰는 것, 열린 포트, 드라이브에 남은 공간, 오래 일하지 않은 개발 서버를 worktree와 컨테이너별로 본다. 무거운 작업이나 개발 서버를 시작하기 전에 먼저 부른다.",
         annotations(read_only_hint = true)
     )]
     fn now(&self) -> Answer {
         answer(ask::now())
+    }
+
+    #[tool(
+        description = "어떤 포트를 무엇이 열고 있는지 본다. 개발 서버의 포트가 이미 쓰이고 있을 때 어느 worktree나 컨테이너의 것인지, 언제부터 켜져 있었는지 알 수 있다.",
+        annotations(read_only_hint = true)
+    )]
+    fn who_uses_port(&self, Parameters(p): Parameters<Port>) -> Answer {
+        answer(ask::port(p.port))
     }
 
     #[tool(
@@ -81,7 +95,7 @@ impl Moonlet {
     }
 
     #[tool(
-        description = "작업이나 컨테이너 하나의 CPU, 메모리, 디스크, 네트워크가 시간에 따라 어떻게 변했는지 표로 본다.",
+        description = "작업이나 컨테이너 하나의 CPU, 메모리, GPU, 디스크, 네트워크가 시간에 따라 어떻게 변했는지 표로 본다.",
         annotations(read_only_hint = true)
     )]
     fn history(&self, Parameters(p): Parameters<History>) -> Answer {

@@ -18,6 +18,7 @@ use anyhow::{Context as _, Result};
 use eframe::egui::{self, ViewportBuilder, ViewportCommand, WindowLevel, vec2};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use moonlet::docker;
 use moonlet::store;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -84,6 +85,8 @@ struct App {
     hidden: bool,
     quitting: bool,
     commands: Receiver<Command>,
+    /// 오래 걸리는 일의 결과.
+    said: (Sender<String>, Receiver<String>),
     tray: Option<Tray>,
     _keys: Option<GlobalHotKeyManager>,
 }
@@ -130,6 +133,7 @@ impl App {
             hidden: false,
             quitting: false,
             commands,
+            said: channel(),
             tray,
             _keys: keys,
         })
@@ -146,6 +150,23 @@ impl App {
                 ctx.send_viewport_cmd(ViewportCommand::Close);
             }
         }
+    }
+
+    fn stop(&mut self, ctx: &egui::Context, name: String, ids: Vec<String>) {
+        self.view.notice = Some(format!("{name} 컨테이너를 멈추는 중입니다."));
+        let (send, ctx) = (self.said.0.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let said = match docker::stop(&ids) {
+                Ok(n) if n == ids.len() => format!("{name} 컨테이너를 멈췄습니다."),
+                Ok(_) => format!("{name} 컨테이너가 1분 안에 멈추지 않았거나 이미 없습니다."),
+                Err(e) => {
+                    store::log(LOG, &format!("{e:#}"));
+                    "도커가 응답하지 않아 멈추지 못했습니다.".into()
+                }
+            };
+            let _ = send.send(said);
+            ctx.request_repaint();
+        });
     }
 
     fn hide(&mut self, ctx: &egui::Context, on: bool) {
@@ -238,6 +259,9 @@ impl eframe::App for App {
         while let Ok(c) = self.commands.try_recv() {
             self.command(ctx, c);
         }
+        while let Ok(s) = self.said.1.try_recv() {
+            self.view.notice = Some(s);
+        }
         if ctx.input(|i| i.viewport().close_requested()) && self.big && !self.quitting {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.fold(ctx, false);
@@ -264,6 +288,15 @@ impl eframe::App for App {
                         left => format!("{done}개를 끝냈고, {left}개는 이미 끝났거나 권한이 없어 끝내지 못했습니다."),
                     });
                 }
+                Some(Act::Slow(ids, on)) => {
+                    let done = platform::slow(&ids, on);
+                    self.view.notice = Some(match (done, on) {
+                        (0, _) => "바꾼 것이 없습니다. 이미 끝났거나 권한이 없습니다.".into(),
+                        (n, true) => format!("프로세스 {n}개가 다른 프로그램에 CPU를 양보합니다."),
+                        (n, false) => format!("프로세스 {n}개를 보통 우선순위로 되돌렸습니다."),
+                    });
+                }
+                Some(Act::Stop(name, ids)) => self.stop(&ctx, name, ids),
                 None if ctx.input(|i| i.key_pressed(egui::Key::Escape)) => self.fold(&ctx, false),
                 None => {}
             }

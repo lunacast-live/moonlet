@@ -21,11 +21,42 @@ pub struct Rates {
     pub disk_name: String,
     /// 초당 주고받은 바이트.
     pub net: f64,
+    pub gpus: Gpus,
+}
+
+/// 프로세스별 GPU 사용량.
+#[derive(Clone, Debug, Default)]
+pub struct Gpus {
+    /// PID마다 쓰고 있는 엔진의 번호와 사용률. 쓰지 않는 것은 넣지 않는다.
+    used: HashMap<u32, Vec<(usize, f64)>>,
+    memory: HashMap<u32, u64>,
+}
+
+impl Gpus {
+    /// 여러 프로세스를 합친 사용률과 메모리. 전체 값처럼 엔진별로 더한 뒤 가장 바쁜 엔진을 고른다.
+    pub fn of(&self, pids: impl Iterator<Item = u32>) -> (f64, u64) {
+        let mut engines: HashMap<usize, f64> = HashMap::new();
+        let mut memory = 0;
+        for pid in pids {
+            for (engine, v) in self.used.get(&pid).into_iter().flatten() {
+                *engines.entry(*engine).or_default() += v;
+            }
+            memory += self.memory.get(&pid).copied().unwrap_or(0);
+        }
+        (engines.into_values().fold(0.0, f64::max).min(100.0), memory)
+    }
+}
+
+/// `pid_1234_luid_...`에서 PID와 나머지를 나눈다.
+fn instance(name: &str) -> Option<(u32, &str)> {
+    let (pid, rest) = name.strip_prefix("pid_")?.split_once('_')?;
+    Some((pid.parse().ok()?, rest))
 }
 
 pub struct Counters {
     query: PDH_HQUERY,
     gpu: Option<PDH_HCOUNTER>,
+    gpu_memory: Option<PDH_HCOUNTER>,
     disk: Option<PDH_HCOUNTER>,
     net: Option<PDH_HCOUNTER>,
     buffer: Vec<u64>,
@@ -50,6 +81,8 @@ impl Counters {
         Ok(Self {
             query,
             gpu: add(r"\GPU Engine(*)\Utilization Percentage"),
+            // `Dedicated Usage`는 드라이버에 따라 끝난 것까지 쌓여 실제보다 클 수 있다.
+            gpu_memory: add(r"\GPU Process Memory(*)\Local Usage"),
             disk: add(r"\PhysicalDisk(*)\% Idle Time"),
             net: add(r"\Network Interface(*)\Bytes Total/sec"),
             buffer: Vec::new(),
@@ -68,10 +101,20 @@ impl Counters {
             return Ok(None);
         }
         // 엔진마다 프로세스 값을 더한 뒤 가장 바쁜 엔진을 고른다. 엔진끼리 더하면 100을 넘는다.
-        let mut engines: HashMap<String, f64> = HashMap::new();
+        let mut names: HashMap<String, usize> = HashMap::new();
+        let mut engines: HashMap<usize, f64> = HashMap::new();
+        let mut gpus = Gpus::default();
         for (name, v) in self.values(self.gpu) {
-            let engine = name.split_once("_luid_").map_or(name.as_str(), |(_, e)| e);
-            *engines.entry(engine.to_owned()).or_default() += v;
+            let Some((pid, engine)) = instance(&name).filter(|_| v > 0.0) else { continue };
+            let next = names.len();
+            let engine = *names.entry(engine.to_owned()).or_insert(next);
+            *engines.entry(engine).or_default() += v;
+            gpus.used.entry(pid).or_default().push((engine, v));
+        }
+        for (name, v) in self.values(self.gpu_memory) {
+            if let Some((pid, _)) = instance(&name).filter(|_| v > 0.0) {
+                *gpus.memory.entry(pid).or_default() += v as u64;
+            }
         }
         let max = |it: &mut dyn Iterator<Item = f64>| it.fold(0.0, f64::max);
         // 인스턴스 이름은 `1 F:`나 `0 C: D:`처럼 번호 뒤에 드라이브가 온다.
@@ -87,6 +130,7 @@ impl Counters {
             disk,
             disk_name,
             net: max(&mut net.iter().map(|(_, v)| *v)),
+            gpus,
         }))
     }
 
@@ -128,5 +172,22 @@ impl Drop for Counters {
     fn drop(&mut self) {
         // SAFETY: 한 번만 닫는다.
         unsafe { PdhCloseQuery(self.query) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 묶음의_gpu는_가장_바쁜_엔진이다() {
+        let gpus = Gpus {
+            used: HashMap::from([(1, vec![(0, 30.0), (1, 5.0)]), (2, vec![(0, 20.0)]), (3, vec![(1, 90.0)])]),
+            memory: HashMap::from([(1, 100), (2, 50)]),
+        };
+        assert_eq!(gpus.of([1, 2].into_iter()), (50.0, 150));
+        assert_eq!(gpus.of([9].into_iter()), (0.0, 0));
+        assert_eq!(instance("pid_12_luid_0x0_phys_0_eng_3"), Some((12, "luid_0x0_phys_0_eng_3")));
+        assert_eq!(instance("_Total"), None);
     }
 }

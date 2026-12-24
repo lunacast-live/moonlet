@@ -4,6 +4,7 @@ const HELP: &str = "\
 moonlet record            화면 없이 계속 기록한다
 moonlet mcp               코딩 에이전트가 조회하는 MCP 서버(stdio)
 moonlet now               지금 상태
+moonlet port <번호>       그 포트를 연 것
 moonlet events [시간]     최근에 평소와 달랐던 일(기본 12시간)
 moonlet at <시각> [분]    그 시각에 바빴던 것. 예: moonlet at 14:20
 moonlet task <이름>       그 작업이 보통 쓰는 양
@@ -19,6 +20,7 @@ fn main() -> anyhow::Result<()> {
         Some("mcp") => return mcp::run(),
         Some("peek") => return peek(),
         Some("now") => ask::now()?,
+        Some("port") => ask::port(arg(1).unwrap_or_default().parse()?)?,
         Some("events") => ask::events(number(1, 12.0)?)?,
         Some("at") => ask::at(arg(1).unwrap_or_default(), number(2, 5.0)? as i64)?,
         Some("task") => ask::task(&args[1..].join(" "))?,

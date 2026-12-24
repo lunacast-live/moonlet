@@ -200,7 +200,7 @@ mod tests {
 
     fn proc(pid: u32, parent: u32, name: &str) -> Proc {
         let id = ProcId { pid, created: i64::from(pid) };
-        Proc { id, parent_pid: parent, name: name.into(), cpu: 0.0, mem: 0, io: 0.0 }
+        Proc { id, parent_pid: parent, name: name.into(), cpu: 0.0, mem: 0, io: 0.0, priority: 8 }
     }
 
     struct Pc {

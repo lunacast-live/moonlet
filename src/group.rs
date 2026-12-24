@@ -8,15 +8,18 @@ use serde::{Deserialize, Serialize};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 use crate::bank;
+use crate::pdh::Gpus;
 use crate::role::{self, Role};
 use crate::sample::{Proc, ProcId, image_path};
+use crate::store::More;
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
     Dev,
     Agent,
     Docker,
+    #[default]
     App,
     System,
 }
@@ -47,7 +50,7 @@ impl Kind {
 pub const DOCKER_SELF: &str = "도커와 WSL";
 
 /// 기록에서 묶음을 알아보는 이름. PID는 들어가지 않는다.
-#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Default, Serialize, Deserialize)]
 pub struct Key {
     pub kind: Kind,
     /// worktree나 저장소. 은행 보안 프로그램도 한곳에 모은다. 다른 앱과 시스템은 비어 있다.
@@ -61,7 +64,7 @@ impl Key {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Usage {
     pub key: Key,
     pub cpu: f64,
@@ -71,6 +74,11 @@ pub struct Usage {
     /// 초당 주고받은 바이트. 컨테이너만 안다.
     pub net: f64,
     pub procs: u32,
+    /// 가장 바쁜 엔진의 사용률. 컨테이너는 모른다.
+    #[serde(default)]
+    pub gpu: f64,
+    #[serde(default)]
+    pub vram: u64,
 }
 
 struct Meta {
@@ -89,7 +97,7 @@ pub struct Grouper {
 impl Grouper {
     pub fn group(&mut self, procs: &[Proc]) -> Result<Vec<Usage>> {
         let keys = self.keys(procs)?;
-        Ok(sum(procs, &keys))
+        Ok(sum(procs, &keys, &Gpus::default()))
     }
 
     /// 프로세스마다 속한 묶음. 순서는 `procs`와 같다.
@@ -206,17 +214,38 @@ impl Grouper {
     }
 }
 
-pub fn sum(procs: &[Proc], keys: &[Key]) -> Vec<Usage> {
+pub fn sum(procs: &[Proc], keys: &[Key], gpus: &Gpus) -> Vec<Usage> {
     let mut out: HashMap<&Key, Usage> = HashMap::new();
+    let mut pids: HashMap<&Key, Vec<u32>> = HashMap::new();
     for (p, key) in procs.iter().zip(keys) {
-        let u =
-            out.entry(key).or_insert_with(|| Usage { key: key.clone(), cpu: 0.0, mem: 0, io: 0.0, net: 0.0, procs: 0 });
+        pids.entry(key).or_default().push(p.id.pid);
+        let u = out.entry(key).or_insert_with(|| Usage { key: key.clone(), ..Default::default() });
         u.cpu += p.cpu;
         u.mem += p.mem;
         u.io += p.io;
         u.procs += 1;
     }
+    for (key, u) in &mut out {
+        (u.gpu, u.vram) = gpus.of(pids[key].iter().copied());
+    }
     out.into_values().collect()
+}
+
+/// 묶음마다 연 포트와 켜진 시각.
+pub fn more(procs: &[Proc], keys: &[Key], ports: &HashMap<u32, Vec<u16>>) -> HashMap<Key, More> {
+    let mut out: HashMap<Key, More> = HashMap::new();
+    for (p, key) in procs.iter().zip(keys) {
+        let m = out.entry(key.clone()).or_default();
+        m.ports.extend(ports.get(&p.id.pid).into_iter().flatten());
+        // 커널이 만든 것은 켜진 시각이 0이다.
+        let started = Some(p.id.started()).filter(|t| *t > 0);
+        m.started = m.started.into_iter().chain(started).min();
+    }
+    for m in out.values_mut() {
+        m.ports.sort_unstable();
+        m.ports.dedup();
+    }
+    out
 }
 
 /// `\device\harddiskvolume3\windows\...`처럼 볼륨 바로 아래의 Windows 폴더인가.

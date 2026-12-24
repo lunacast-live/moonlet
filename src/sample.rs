@@ -75,6 +75,13 @@ pub struct ProcId {
     pub created: i64,
 }
 
+impl ProcId {
+    /// 켜진 시각(초). Windows는 1601년부터 100ns 단위로 센다.
+    pub fn started(self) -> i64 {
+        self.created / 10_000_000 - 11_644_473_600
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Proc {
     pub id: ProcId,
@@ -85,6 +92,8 @@ pub struct Proc {
     pub mem: u64,
     /// 초당 읽고 쓴 바이트. 디스크 외의 I/O도 섞인다.
     pub io: f64,
+    /// Windows의 기본 우선순위. 보통은 8이다.
+    pub priority: i32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -92,6 +101,9 @@ pub struct Totals {
     pub cpu: f64,
     pub mem_used: u64,
     pub mem_total: u64,
+    /// 프로그램들이 쓰겠다고 예약한 메모리와 그 한도. 한도가 차면 여유가 있어 보여도 프로그램이 꺼진다.
+    pub commit_used: u64,
+    pub commit_total: u64,
 }
 
 pub struct Sample {
@@ -106,6 +118,7 @@ struct Raw {
     cpu_time: i64,
     mem: u64,
     io_bytes: i64,
+    priority: i32,
 }
 
 struct Previous {
@@ -139,7 +152,7 @@ impl Sampler {
         let raws = self.read_processes()?;
         let now = Instant::now();
         let (idle, busy_and_idle) = system_times()?;
-        let (mem_used, mem_total) = memory()?;
+        let memory = memory()?;
 
         let procs = raws.iter().map(|r| (r.id, (r.cpu_time, r.io_bytes))).collect();
         let current = Previous { at: now, idle, busy_and_idle, procs };
@@ -169,10 +182,11 @@ impl Sampler {
                     cpu: ((r.cpu_time - cpu0).max(0) as f64 * scale).min(100.0),
                     mem: r.mem,
                     io: (r.io_bytes - io0).max(0) as f64 / secs,
+                    priority: r.priority,
                 }
             })
             .collect();
-        Ok(Some(Sample { totals: Totals { cpu, mem_used, mem_total }, procs }))
+        Ok(Some(Sample { totals: Totals { cpu, ..memory }, procs }))
     }
 
     fn read_processes(&mut self) -> Result<Vec<Raw>> {
@@ -219,6 +233,7 @@ impl Sampler {
                     cpu_time: info.user_time + info.kernel_time,
                     mem: info.working_set_private,
                     io_bytes: info.read_bytes + info.write_bytes,
+                    priority: info.base_priority,
                 });
             }
             if info.next_entry_offset == 0 {
@@ -294,7 +309,7 @@ fn system_times() -> Result<(u64, u64)> {
     Ok((n(idle), n(kernel) + n(user)))
 }
 
-fn memory() -> Result<(u64, u64)> {
+fn memory() -> Result<Totals> {
     // SAFETY: 크기를 채운 구조체를 넘긴다.
     unsafe {
         let mut m: MEMORYSTATUSEX = std::mem::zeroed();
@@ -302,6 +317,13 @@ fn memory() -> Result<(u64, u64)> {
         if GlobalMemoryStatusEx(&mut m) == 0 {
             bail!("전체 메모리를 읽지 못했습니다");
         }
-        Ok((m.ullTotalPhys - m.ullAvailPhys, m.ullTotalPhys))
+        Ok(Totals {
+            cpu: 0.0,
+            mem_used: m.ullTotalPhys - m.ullAvailPhys,
+            mem_total: m.ullTotalPhys,
+            // 이름과 달리 페이지 파일이 아니라 예약 한도다.
+            commit_used: m.ullTotalPageFile.saturating_sub(m.ullAvailPageFile),
+            commit_total: m.ullTotalPageFile,
+        })
     }
 }

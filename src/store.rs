@@ -8,11 +8,14 @@ use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
+use crate::drive::Drive;
 use crate::group::{Key, Kind, Usage};
 
 const KEEP_USAGE_DAYS: i64 = 14;
 const KEEP_TOTAL_DAYS: i64 = 90;
 const KEEP_DETAIL_DAYS: i64 = 3;
+/// 1분 평균 CPU가 이보다 낮으면 놀고 있는 것으로 본다. 가만히 있는 서버도 정리 작업으로 조금은 쓴다.
+const QUIET_CPU: f64 = 0.3;
 
 /// `%LOCALAPPDATA%`에 두지 않는다. 스토어 방식으로 설치된 앱에서 실행하면 그 앱만 보는
 /// 사본으로 갈라져, 수집기와 조회하는 쪽이 서로 다른 파일을 보게 된다.
@@ -52,6 +55,21 @@ pub struct LiveItem {
     #[serde(flatten)]
     pub usage: Usage,
     pub usual: Option<Baseline>,
+    #[serde(default)]
+    pub more: More,
+}
+
+/// 묶음에 대해 지금만 알 수 있는 것. 지난 기록에는 남기지 않는다.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct More {
+    /// 연결을 기다리는 포트. 컨테이너는 이 PC에 연 포트다.
+    pub ports: Vec<u16>,
+    /// 가장 먼저 켜진 시각.
+    pub started: Option<i64>,
+    /// 이때부터 CPU를 거의 쓰지 않았다. 개발 작업만 안다.
+    pub quiet: Option<i64>,
+    /// 같은 이름의 컨테이너가 여럿이면 모두 들어간다.
+    pub containers: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -68,6 +86,12 @@ pub struct Live {
     pub net: f64,
     pub docker: bool,
     pub items: Vec<LiveItem>,
+    #[serde(default)]
+    pub commit_used: u64,
+    #[serde(default)]
+    pub commit_total: u64,
+    #[serde(default)]
+    pub drives: Vec<Drive>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -79,6 +103,9 @@ pub struct Minute {
     pub io: f64,
     pub net: f64,
     pub procs: u32,
+    pub gpu: f64,
+    /// MB
+    pub vram: f64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -108,10 +135,12 @@ pub enum What {
     Relaunched,
     PcCpu,
     PcMemory,
+    /// 드라이브가 거의 찼다. `peak`는 가장 적었을 때 남은 GB, `who`는 드라이브다.
+    Space,
 }
 
 impl What {
-    pub const ALL: [What; 9] = [
+    pub const ALL: [What; 10] = [
         What::Cpu,
         What::Memory,
         What::Growing,
@@ -121,6 +150,7 @@ impl What {
         What::Relaunched,
         What::PcCpu,
         What::PcMemory,
+        What::Space,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -134,6 +164,7 @@ impl What {
             What::Relaunched => "relaunched",
             What::PcCpu => "pc_cpu",
             What::PcMemory => "pc_memory",
+            What::Space => "space",
         }
     }
 
@@ -196,6 +227,14 @@ impl Store {
              CREATE TABLE IF NOT EXISTS away(start INTEGER PRIMARY KEY, \"end\" INTEGER);
              CREATE TABLE IF NOT EXISTS live(id INTEGER PRIMARY KEY CHECK(id = 1), json TEXT NOT NULL);",
         )?;
+        // 앞 버전의 기록에는 GPU 칸이 없다.
+        let old = db.prepare("SELECT gpu FROM usage LIMIT 0").is_err();
+        if old {
+            db.execute_batch(
+                "ALTER TABLE usage ADD COLUMN gpu REAL NOT NULL DEFAULT 0;
+                 ALTER TABLE usage ADD COLUMN vram REAL NOT NULL DEFAULT 0;",
+            )?;
+        }
         Ok(Self { db, ids: HashMap::new() })
     }
 
@@ -246,9 +285,12 @@ impl Store {
             tx.prepare_cached("INSERT OR REPLACE INTO total VALUES(?,?,?,?,?,?,?,?,?,?)")?.execute(params![
                 t, n.cpu, n.cpu_max, n.mem, n.mem_max, n.gpu, n.disk, n.net, n.self_cpu, n.self_mem
             ])?;
-            let mut put = tx.prepare_cached("INSERT OR REPLACE INTO usage VALUES(?,?,?,?,?,?,?,?,?)")?;
+            let mut put = tx.prepare_cached(
+                "INSERT OR REPLACE INTO usage(t, item, cpu, cpu_max, mem, mem_max, io, net, procs, gpu, vram)
+                 VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            )?;
             for (id, (_, m)) in ids.iter().zip(items) {
-                put.execute(params![t, id, m.cpu, m.cpu_max, m.mem, m.mem_max, m.io, m.net, m.procs])?;
+                put.execute(params![t, id, m.cpu, m.cpu_max, m.mem, m.mem_max, m.io, m.net, m.procs, m.gpu, m.vram])?;
             }
         }
         tx.commit()?;
@@ -276,6 +318,20 @@ impl Store {
     pub fn live(&self) -> Result<Option<Live>> {
         let json: Option<String> = self.db.query_row("SELECT json FROM live", [], |r| r.get(0)).optional()?;
         Ok(json.map(|j| serde_json::from_str(&j)).transpose()?)
+    }
+
+    /// 켜진 뒤로, 또는 하루 안에서 마지막으로 일한 다음의 시각. 하루보다 앞은 보지 않는다.
+    pub fn quiet_since(&self, key: &Key, started: i64) -> Result<Option<i64>> {
+        let from = started.max(now() - 86_400);
+        let mut q = self.db.prepare_cached(
+            "SELECT MIN(t), MAX(CASE WHEN cpu >= ?1 THEN t END) FROM usage
+             WHERE item = (SELECT id FROM item WHERE kind = ?2 AND place = ?3 AND name = ?4) AND t >= ?5",
+        )?;
+        let (first, busy): (Option<i64>, Option<i64>) = q
+            .query_row(params![QUIET_CPU, key.kind.as_str(), key.place, key.name, from], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?;
+        Ok(busy.map(|t| t + 60).or(first))
     }
 
     pub fn open_event(&mut self, e: &Event) -> Result<i64> {

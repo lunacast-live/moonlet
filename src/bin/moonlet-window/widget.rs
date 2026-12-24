@@ -75,6 +75,14 @@ pub fn value(m: Metric, f: &Frame) -> String {
 
 fn reason(e: &Event, frame: Option<&Frame>) -> Why {
     let row = frame.and_then(|f| f.rows.iter().find(|r| Some(&r.usage.key) == e.item.as_ref()));
+    if e.what == What::Space {
+        return Why {
+            name: format!("{} 드라이브", e.who.as_deref().unwrap_or("어느")),
+            place: String::new(),
+            now: format!("{:.1}GB", e.peak),
+            usual: "남은 공간이 거의 없음".into(),
+        };
+    }
     let (name, place) =
         e.item.as_ref().map_or_else(|| ("PC 전체".into(), String::new()), |k| (k.name.clone(), k.place.clone()));
     let rate = |v: f64| format!("{}/s", ask::size(v));
@@ -89,6 +97,7 @@ fn reason(e: &Event, frame: Option<&Frame>) -> Why {
         What::PcMemory => (frame.map_or(e.peak, |f| mem_pct(&f.totals)), ask::pct),
         What::Restarted => (e.peak, |v| format!("{v:.0}번")),
         What::Relaunched => (e.peak, |v| format!("1분 {v:.0}번")),
+        What::Space => (e.peak, |v| format!("{v:.1}GB")),
     };
     let label = match e.what {
         What::Cpu | What::PcCpu => "CPU",
@@ -98,6 +107,7 @@ fn reason(e: &Event, frame: Option<&Frame>) -> Why {
         What::Io => "디스크",
         What::Restarted => "다시 시작",
         What::Relaunched => "계속 꺼졌다 켜짐",
+        What::Space => "남은 공간",
     };
     let usual = match (e.what, e.usual_hi) {
         (What::Relaunched, _) => label.to_owned(),

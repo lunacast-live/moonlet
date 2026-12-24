@@ -1,6 +1,6 @@
 //! 펼친 창.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use eframe::egui::{
     self, Align, Color32, CursorIcon, Layout, Rect, Role, ScrollArea, Sense, Stroke, Ui, UiBuilder, ViewportCommand,
@@ -31,6 +31,7 @@ pub enum Tab {
     Dev,
     Docker,
     App,
+    Quiet,
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -38,11 +39,17 @@ pub enum Sort {
     Odd,
     Cpu,
     Mem,
+    Gpu,
+    Io,
 }
 
 pub enum Act {
     Collapse,
     End(Vec<ProcId>),
+    /// 우선순위를 낮추거나(`true`) 되돌린다.
+    Slow(Vec<ProcId>, bool),
+    /// 이름과 컨테이너 ID.
+    Stop(String, Vec<String>),
 }
 
 pub struct View {
@@ -51,6 +58,7 @@ pub struct View {
     pub open: Option<Key>,
     pub tab: Tab,
     pub sort: Sort,
+    pub search: String,
     /// 막 펼쳤다. 맨 위부터 보인다.
     fresh: bool,
     /// 누른 사건의 줄이 보이게 옮겨야 한다.
@@ -60,6 +68,7 @@ pub struct View {
     more_rows: HashSet<String>,
     /// 「정말 종료할까요」를 보여 주고 있는 묶음.
     confirm: Option<Key>,
+    order: Order,
     /// 종료한 뒤의 결과나 단축키 안내.
     pub notice: Option<String>,
 }
@@ -72,15 +81,26 @@ impl Default for View {
             open: None,
             tab: Tab::All,
             sort: Sort::Odd,
+            search: String::new(),
             fresh: true,
             reveal: false,
             options: false,
             more_events: false,
             more_rows: HashSet::new(),
             confirm: None,
+            order: Order::default(),
             notice: None,
         }
     }
+}
+
+/// 목록이 마지막으로 놓인 순서. 줄을 펼쳐 둔 동안에는 이대로 두어 단추가 달아나지 않게 한다.
+#[derive(Clone, Default)]
+struct Order {
+    /// 이 가운데 하나라도 바뀌면 다시 정렬한다.
+    by: Option<(Tab, Sort, Option<i64>, String)>,
+    rows: Vec<Key>,
+    names: Vec<String>,
 }
 
 impl View {
@@ -98,6 +118,10 @@ pub fn ui(ui: &mut Ui, data: &Data, s: &mut Settings, v: &mut View) -> Option<Ac
     let rect = ui.max_rect();
     ui.painter().rect_filled(rect, 14.0, BACK);
     let mut act = None;
+    // 찾는 중의 Esc는 창을 접지 않고 찾기만 끝낸다.
+    if !v.search.is_empty() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        v.search.clear();
+    }
     bar(ui, v, &mut act);
     if v.options {
         // 내려가 있을 때 눌러도 보이도록 스크롤 밖에 둔다.
@@ -130,7 +154,7 @@ pub fn ui(ui: &mut Ui, data: &Data, s: &mut Settings, v: &mut View) -> Option<Ac
             numbers(ui, data, s, v, frame);
             happenings(ui, &data.past, s, v);
             chart(ui, &data.past, v, now);
-            list(ui, &data.past, v, frame, now, &mut act);
+            list(ui, data, v, frame, now, &mut act);
         });
     });
     edges(ui, rect);
@@ -296,7 +320,28 @@ fn numbers(ui: &mut Ui, data: &Data, s: &Settings, v: &View, frame: Option<&Fram
             num(p, pos2(cell.right() - 16.0, y), Side::Right, &show(*m), font(17.0, Medium), INK);
         }
     }
+    rooms(ui, &data.past);
     ui.add_space(20.0);
+}
+
+/// 드라이브마다 남은 공간. 지난 시각을 보고 있어도 지금 값이다.
+fn rooms(ui: &mut Ui, past: &Past) {
+    if past.drives.is_empty() {
+        return;
+    }
+    let row = strip(ui, 36.0);
+    let p = ui.painter();
+    let y = row.center().y + 4.0;
+    let f = || font(14.0, Regular);
+    let mut x = row.left() + 16.0;
+    x += text(p, pos2(x, y), Side::Left, "지금 남은 공간", f(), DIM) + 16.0;
+    for d in &past.drives {
+        let s = format!("{} {}", d.name, ask::room(d.free));
+        if x + num_width(p, &s, &f()) > row.right() {
+            break;
+        }
+        x += num(p, pos2(x, y), Side::Left, &s, f(), if d.low() { HOT } else { INK }) + 18.0;
+    }
 }
 
 fn heading(ui: &mut Ui, s: &str) -> Rect {
@@ -507,7 +552,19 @@ fn over(r: &Row) -> f64 {
     detect::odd(&r.usage, b).into_iter().map(of).fold(0.0, f64::max)
 }
 
-fn list(ui: &mut Ui, past: &Past, v: &mut View, frame: Option<&Frame>, now: i64, act: &mut Option<Act>) {
+/// 이름, PID, 포트 가운데 하나라도 맞는가.
+fn matches(r: &Row, search: &str) -> bool {
+    let s = search.trim().to_lowercase();
+    if s.is_empty() || r.usage.key.title().to_lowercase().contains(&s) {
+        return true;
+    }
+    let number = s.parse::<u32>().ok();
+    number.is_some_and(|n| r.more.ports.iter().any(|p| u32::from(*p) == n) || r.procs.iter().any(|c| c.id.pid == n))
+        || r.procs.iter().any(|c| c.name.to_lowercase().contains(&s))
+}
+
+fn list(ui: &mut Ui, data: &Data, v: &mut View, frame: Option<&Frame>, now: i64, act: &mut Option<Act>) {
+    let past = data.past.as_ref();
     let title = v.at.map_or_else(|| "지금 쓰는 것".to_owned(), |t| format!("{}에 쓰던 것", ask::clock(t)));
     let head = heading(ui, &title);
     // 지난 시각의 값이 오기 전에는 줄의 자리가 정해지지 않는다.
@@ -525,17 +582,30 @@ fn list(ui: &mut Ui, past: &Past, v: &mut View, frame: Option<&Frame>, now: i64,
     });
     let row = strip(ui, 40.0);
     left(ui, row, |ui| {
-        for (tab, name) in [(Tab::All, "전체"), (Tab::Dev, "개발 작업"), (Tab::Docker, "도커"), (Tab::App, "앱")]
-        {
+        for (tab, name) in [
+            (Tab::All, "전체"),
+            (Tab::Dev, "개발 작업"),
+            (Tab::Quiet, "쉬는 작업"),
+            (Tab::Docker, "도커"),
+            (Tab::App, "앱"),
+        ] {
             if chip(ui, name, v.tab == tab).clicked() {
                 v.tab = tab;
             }
             ui.add_space(4.0);
         }
     });
-    right(ui, row, |ui| {
-        for (sort, name) in [(Sort::Mem, "메모리순"), (Sort::Cpu, "CPU순"), (Sort::Odd, "평소보다 늘어난 순")]
-        {
+    let area = Rect::from_min_max(pos2((row.right() - 250.0).max(row.left() + 380.0), row.top()), row.max);
+    search(ui, area.shrink2(vec2(0.0, 4.0)), &mut v.search);
+    let row = strip(ui, 40.0);
+    left(ui, row, |ui| {
+        for (sort, name) in [
+            (Sort::Odd, "평소보다 늘어난 순"),
+            (Sort::Cpu, "CPU순"),
+            (Sort::Mem, "메모리순"),
+            (Sort::Gpu, "GPU순"),
+            (Sort::Io, "읽고 쓰기순"),
+        ] {
             if chip(ui, name, v.sort == sort).clicked() {
                 v.sort = sort;
             }
@@ -563,16 +633,29 @@ fn list(ui: &mut Ui, past: &Past, v: &mut View, frame: Option<&Frame>, now: i64,
             Tab::Dev => matches!(r.usage.key.kind, Kind::Dev | Kind::Agent),
             Tab::Docker => r.usage.key.kind == Kind::Docker,
             Tab::App => matches!(r.usage.key.kind, Kind::App | Kind::System),
+            Tab::Quiet => ask::resting(&r.more, now).is_some(),
         })
+        .filter(|r| matches(r, &v.search))
         .collect();
     let rank = |r: &Row| match v.sort {
         Sort::Odd => over(r) * 1e7 + mb(r.usage.mem),
         Sort::Cpu => r.usage.cpu * 1e4 + mb(r.usage.mem) / 1e3,
         Sort::Mem => mb(r.usage.mem),
+        Sort::Gpu => r.usage.gpu * 1e6 + mb(r.usage.vram),
+        Sort::Io => r.usage.io,
     };
     rows.sort_by(|a, b| rank(b).total_cmp(&rank(a)));
+    let by = Some((v.tab, v.sort, v.at, v.search.clone()));
+    let hold = v.open.is_some() && v.order.by == by;
+    if hold {
+        let places: HashMap<&Key, usize> = v.order.rows.iter().zip(0..).collect();
+        rows.sort_by_key(|r| places.get(&r.usage.key).copied().unwrap_or(usize::MAX));
+    }
     if rows.is_empty() {
         let s = match v.tab {
+            _ if !v.search.trim().is_empty() => "찾는 것이 없습니다. 이름, PID, 포트 번호로 찾을 수 있습니다.",
+            Tab::Quiet if v.at.is_some() => "쉬는 작업은 지금 것만 볼 수 있습니다.",
+            Tab::Quiet => "한 시간 넘게 쉬는 개발 작업이 없습니다.",
             Tab::Docker if !past.docker && v.at.is_none() => "도커가 꺼져 있습니다.",
             Tab::Docker => "실행 중인 컨테이너가 없습니다.",
             _ => "실행 중인 것이 없습니다.",
@@ -583,6 +666,8 @@ fn list(ui: &mut Ui, past: &Past, v: &mut View, frame: Option<&Frame>, now: i64,
         cpu: rows.iter().map(|r| r.usage.cpu).fold(30.0, f64::max),
         mem: rows.iter().map(|r| mb(r.usage.mem)).fold(2048.0, f64::max),
         ready,
+        sort: v.sort,
+        now,
     };
 
     let mut names: Vec<&str> = Vec::new();
@@ -597,17 +682,33 @@ fn list(ui: &mut Ui, past: &Past, v: &mut View, frame: Option<&Frame>, now: i64,
         let odd = v.sort == Sort::Odd && rows.iter().any(|r| section(&r.usage.key) == *n && over(r) > 0.0);
         if odd { 0 } else { [bank::PLACE, "앱", "시스템"].iter().position(|x| x == n).map_or(1, |i| i + 2) }
     });
+    if hold {
+        names.sort_by_key(|n| v.order.names.iter().position(|x| x == n).unwrap_or(usize::MAX));
+    }
+    v.order = Order {
+        by,
+        rows: rows.iter().map(|r| r.usage.key.clone()).collect(),
+        names: names.iter().map(|n| (*n).to_owned()).collect(),
+    };
     for name in names {
         let mine: Vec<&Row> = rows.iter().copied().filter(|r| section(&r.usage.key) == name).collect();
-        group(ui, name, &mine, &scale, past, v, now, act);
+        group(ui, name, &mine, &scale, data, v, act);
     }
-    if v.tab == Tab::All {
+    if v.tab == Tab::All && v.search.trim().is_empty() {
         let mem: u64 = frame.rows.iter().map(|r| r.usage.mem).sum();
         let mem = ask::gb(mb(frame.totals.mem_used.saturating_sub(mem)));
         let cpu = frame.totals.cpu - frame.rows.iter().map(|r| r.usage.cpu).sum::<f64>();
         let mut left = vec![format!("프로세스에 속하지 않는 메모리(커널, 공유, 드라이버): {mem}")];
         if cpu >= 1.0 {
             left.push(format!("나누지 못한 CPU(금방 켜졌다 꺼진 프로그램 등): {}", ask::pct(cpu)));
+        }
+        if frame.totals.commit_total > 0 {
+            let gb = |b: u64| mb(b) / 1024.0;
+            left.push(format!(
+                "프로그램들이 예약한 메모리: {:.0} / {:.0}GB(한도가 차면 새 프로그램이 실패합니다)",
+                gb(frame.totals.commit_used),
+                gb(frame.totals.commit_total)
+            ));
         }
         ui.add_space(12.0);
         for s in left {
@@ -619,6 +720,20 @@ fn list(ui: &mut Ui, past: &Past, v: &mut View, frame: Option<&Frame>, now: i64,
     }
 }
 
+fn search(ui: &mut Ui, rect: Rect, s: &mut String) {
+    ui.painter().rect_filled(rect, 9.0, SOFT);
+    let edit = egui::TextEdit::singleline(s)
+        .hint_text(egui::RichText::new("이름, PID, 포트로 찾기").color(DIM))
+        .font(font(14.0, Regular))
+        .frame(egui::Frame::NONE)
+        .desired_width(f32::INFINITY);
+    let inner = rect.shrink2(vec2(12.0, 0.0));
+    left(ui, inner, |ui| {
+        let r = ui.add(edit);
+        r.widget_info(|| WidgetInfo::labeled(Role::TextInput, true, "찾기"));
+    });
+}
+
 /// 목록 전체가 함께 쓰는 것.
 struct Scale {
     /// 막대의 끝 값.
@@ -626,6 +741,8 @@ struct Scale {
     mem: f64,
     /// 고른 시각의 값이 맞는가.
     ready: bool,
+    sort: Sort,
+    now: i64,
 }
 
 /// 이름, CPU, 메모리 세 칸.
@@ -636,10 +753,7 @@ fn columns(rect: Rect) -> [Rect; 3] {
     [at(0.0, w * 1.5), at(w * 1.5 + gap, w), at(w * 2.5 + gap * 2.0, w)]
 }
 
-#[expect(clippy::too_many_arguments)]
-fn group(
-    ui: &mut Ui, name: &str, rows: &[&Row], scale: &Scale, past: &Past, v: &mut View, now: i64, act: &mut Option<Act>,
-) {
+fn group(ui: &mut Ui, name: &str, rows: &[&Row], scale: &Scale, data: &Data, v: &mut View, act: &mut Option<Act>) {
     ui.add_space(14.0);
     let head = strip(ui, 32.0).shrink2(vec2(8.0, 0.0));
     let [a, b, c] = columns(head);
@@ -657,7 +771,7 @@ fn group(
     for r in visible {
         line(ui, r, scale, v);
         if v.open.as_ref() == Some(&r.usage.key) {
-            detail(ui, r, past, v, now, act);
+            detail(ui, r, data, v, scale.now, act);
         }
     }
     if rows.len() > FEW_ROWS {
@@ -668,15 +782,28 @@ fn group(
     }
 }
 
-fn about(r: &Row) -> String {
+fn about(r: &Row, scale: &Scale) -> String {
     let u = &r.usage;
     let rate = |v: f64| format!("{}/s", ask::size(v));
     let mut out = match u.key.kind {
         Kind::Docker => format!("컨테이너, 네트워크 {}", rate(u.net)),
         _ => format!("프로세스 {}개", u.procs),
     };
-    if u.io >= ask::BUSY_IO {
+    if ask::uses_gpu(u) || scale.sort == Sort::Gpu && u.key.kind != Kind::Docker {
+        out += &format!(", GPU {} {}", ask::pct(u.gpu), ask::gb(mb(u.vram)));
+    }
+    if u.io >= ask::BUSY_IO || scale.sort == Sort::Io {
         out += &format!(", 읽고 쓰기 {}", rate(u.io));
+    }
+    if slowed(r) {
+        out += ", 우선순위 낮춤";
+    }
+    // 앱이 여는 포트는 많고 뜻이 없어 열어 봐야 나온다.
+    if matches!(u.key.kind, Kind::Dev | Kind::Docker) && !r.more.ports.is_empty() {
+        out += &format!(", {}", ask::ports(&r.more.ports));
+    }
+    if let Some(s) = ask::resting(&r.more, scale.now) {
+        out += &format!(", {}째 쉬는 중", ask::long(s));
     }
     out
 }
@@ -692,7 +819,7 @@ fn line(ui: &mut Ui, r: &Row, scale: &Scale, v: &mut View) {
     p.hline(rect.x_range(), rect.top(), Stroke::new(1.0, LINE));
     let [a, b, c] = columns(rect.shrink2(vec2(8.0, 0.0)));
     fit(p, pos2(a.left(), a.top() + 20.0), Side::Left, &r.usage.key.name, font(15.0, Medium), INK, a.width());
-    fit(p, pos2(a.left(), a.top() + 39.0), Side::Left, &about(r), font(13.0, Regular), DIM, a.width());
+    fit(p, pos2(a.left(), a.top() + 39.0), Side::Left, &about(r, scale), font(13.0, Regular), DIM, a.width());
     let odd = r.usual.as_ref().map(|b| detect::odd(&r.usage, b)).unwrap_or_default();
     let u = r.usual.as_ref();
     let cpu = Cell {
@@ -749,7 +876,8 @@ fn cell(p: &egui::Painter, rect: Rect, c: &Cell) {
     p.rect_filled(bar, 2.0, if c.odd { HOT } else { c.color });
 }
 
-fn detail(ui: &mut Ui, r: &Row, past: &Past, v: &mut View, now: i64, act: &mut Option<Act>) {
+fn detail(ui: &mut Ui, r: &Row, data: &Data, v: &mut View, now: i64, act: &mut Option<Act>) {
+    let past = data.past.as_ref();
     let key = &r.usage.key;
     egui::Frame::new().fill(SOFT).corner_radius(14).inner_margin(egui::Margin::symmetric(8, 12)).show(ui, |ui| {
         let since = now - v.span;
@@ -770,6 +898,11 @@ fn detail(ui: &mut Ui, r: &Row, past: &Past, v: &mut View, now: i64, act: &mut O
         };
         let rect = strip(ui, 26.0);
         fit(ui.painter(), rect.left_center(), Side::Left, &said, font(14.0, Regular), INK, rect.width());
+        let facts = ask::facts(&r.more, now);
+        if !facts.is_empty() {
+            let rect = strip(ui, 24.0);
+            fit(ui.painter(), rect.left_center(), Side::Left, &facts, font(14.0, Regular), DIM, rect.width());
+        }
 
         let points = past.detail.as_ref().filter(|(k, _)| k == key).map(|(_, p)| p.as_slice()).unwrap_or_default();
         let by: fn(&Point) -> f64 = if is_cpu { |q| q.cpu } else { |q| q.mem };
@@ -790,13 +923,14 @@ fn detail(ui: &mut Ui, r: &Row, past: &Past, v: &mut View, now: i64, act: &mut O
         text(p, axis.left_center(), Side::Left, &ask::clock(since), font(13.0, Regular), DIM);
         text(p, axis.center(), Side::Center, &label, font(13.0, Regular), DIM);
         text(p, axis.right_center(), Side::Right, "지금", font(13.0, Regular), DIM);
-        children(ui, r);
+        children(ui, r, now);
+        inside(ui, r, data, v);
         ending(ui, r, v, act);
     });
     ui.add_space(8.0);
 }
 
-fn children(ui: &mut Ui, r: &Row) {
+fn children(ui: &mut Ui, r: &Row, now: i64) {
     let mut procs: Vec<_> = r.procs.iter().collect();
     procs.sort_by(|a, b| (b.cpu, b.mem).partial_cmp(&(a.cpu, a.mem)).unwrap_or(std::cmp::Ordering::Equal));
     for c in procs.iter().take(FEW_CHILDREN) {
@@ -805,7 +939,18 @@ fn children(ui: &mut Ui, r: &Row) {
         p.hline(rect.x_range(), rect.top(), Stroke::new(1.0, LINE));
         let [a, b, m] = columns(rect);
         let w = fit(p, a.left_center(), Side::Left, &c.name, font(14.0, Regular), INK, a.width() - 60.0);
-        text(p, a.left_center() + vec2(w + 8.0, 0.0), Side::Left, &c.id.pid.to_string(), font(13.0, Regular), DIM);
+        let mut said = vec![c.id.pid.to_string()];
+        if !c.ports.is_empty() {
+            said.push(ask::ports(&c.ports));
+        }
+        if c.gpu >= 1.0 || mb(c.vram) >= 100.0 {
+            said.push(format!("GPU {} {}", ask::pct(c.gpu), ask::gb(mb(c.vram))));
+        }
+        if c.id.started() > 0 {
+            said.push(format!("켜진 지 {}", ask::long(now - c.id.started())));
+        }
+        let at = a.left_center() + vec2(w + 8.0, 0.0);
+        fit(p, at, Side::Left, &said.join(", "), font(13.0, Regular), DIM, a.width() - w - 8.0);
         num(p, b.left_center(), Side::Left, &ask::pct(c.cpu), font(14.0, Regular), INK);
         num(p, m.left_center(), Side::Left, &ask::gb(mb(c.mem)), font(14.0, Regular), INK);
     }
@@ -816,27 +961,79 @@ fn children(ui: &mut Ui, r: &Row) {
     }
 }
 
+/// 컨테이너 안의 프로세스.
+fn inside(ui: &mut Ui, r: &Row, data: &Data, v: &View) {
+    if r.usage.key.kind != Kind::Docker || v.at.is_some() {
+        return;
+    }
+    let say = |ui: &mut Ui, s: &str| {
+        let rect = strip(ui, 30.0);
+        ui.painter().hline(rect.x_range(), rect.top(), Stroke::new(1.0, LINE));
+        fit(ui.painter(), rect.left_center(), Side::Left, s, font(13.0, Regular), DIM, rect.width());
+    };
+    let all = match data.inside.as_deref().filter(|(k, _)| *k == r.usage.key) {
+        Some((_, Some(all))) => all,
+        Some((_, None)) => return say(ui, "컨테이너 안의 프로세스를 읽지 못했습니다."),
+        None => return say(ui, "컨테이너 안의 프로세스를 읽는 중입니다."),
+    };
+    say(ui, "컨테이너 안의 프로세스. 함께 쓰는 메모리를 겹쳐 세어 합계는 위의 값보다 클 수 있습니다.");
+    for c in all.iter().take(FEW_CHILDREN) {
+        let rect = strip(ui, 30.0);
+        let p = ui.painter();
+        p.hline(rect.x_range(), rect.top(), Stroke::new(1.0, LINE));
+        let [a, _, m] = columns(rect);
+        fit(p, a.left_center(), Side::Left, &c.name, font(14.0, Regular), INK, a.width());
+        num(p, m.left_center(), Side::Left, &ask::gb(mb(c.mem)), font(14.0, Regular), INK);
+    }
+    if all.len() > FEW_CHILDREN {
+        say(ui, &format!("그 밖에 {}개", all.len() - FEW_CHILDREN));
+    }
+}
+
+/// 보통(8)인 것이 없고 한 단계 낮은(6) 것이 있으면 우리가 낮춘 것으로 본다.
+fn slowed(r: &Row) -> bool {
+    r.procs.iter().any(|c| c.priority == 6) && r.procs.iter().all(|c| c.priority != 8)
+}
+
 /// 여러 세션이 한데 묶인 클로드와 Windows에는 종료 단추를 두지 않는다.
 fn can_end(r: &Row) -> bool {
     matches!(r.usage.key.kind, Kind::Dev | Kind::App) && !r.procs.is_empty() && r.usage.key.name != "claude"
 }
 
 fn ending(ui: &mut Ui, r: &Row, v: &mut View, act: &mut Option<Act>) {
-    if !can_end(r) || v.at.is_some() {
+    let stop = !r.more.containers.is_empty();
+    if !(can_end(r) || stop) || v.at.is_some() {
         return;
     }
     let asking = v.confirm.as_ref() == Some(&r.usage.key);
     let row = strip(ui, 44.0);
     left(ui, row.with_min_y(row.top() + 8.0), |ui| {
         if !asking {
-            if chip(ui, "종료", true).clicked() {
+            if chip(ui, if stop { "컨테이너 멈추기" } else { "종료" }, true).clicked() {
                 v.confirm = Some(r.usage.key.clone());
+            }
+            if !stop {
+                ui.add_space(8.0);
+                let slow = slowed(r);
+                let name = if slow { "우선순위 되돌리기" } else { "우선순위 낮추기" };
+                let help = "다른 프로그램이 바쁠 때 CPU를 양보하게 합니다. 끄지 않고 언제든 되돌릴 수 있습니다.";
+                if chip(ui, name, true).on_hover_text(help).clicked() {
+                    *act = Some(Act::Slow(r.procs.iter().map(|c| c.id).collect(), !slow));
+                }
             }
             return;
         }
-        let s = format!("프로세스 {}개를 강제로 끝냅니다. 저장하지 않은 내용은 사라집니다.", r.procs.len());
-        if chip(ui, "강제 종료", true).clicked() {
-            *act = Some(Act::End(r.procs.iter().map(|c| c.id).collect()));
+        let s = if stop {
+            "이 컨테이너를 쓰는 서버의 연결이 끊깁니다. 컨테이너와 데이터는 지우지 않습니다.".to_owned()
+        } else {
+            format!("프로세스 {}개를 강제로 끝냅니다. 저장하지 않은 내용은 사라집니다.", r.procs.len())
+        };
+        if chip(ui, if stop { "멈추기" } else { "강제 종료" }, true).clicked() {
+            *act = Some(if stop {
+                Act::Stop(r.usage.key.title(), r.more.containers.clone())
+            } else {
+                Act::End(r.procs.iter().map(|c| c.id).collect())
+            });
             v.confirm = None;
         }
         ui.add_space(4.0);

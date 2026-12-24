@@ -10,7 +10,7 @@ use egui_kittest::kittest::Queryable;
 use moonlet::group::{Key, Kind, Usage};
 use moonlet::pdh::Rates;
 use moonlet::sample::{ProcId, Totals};
-use moonlet::store::{Baseline, Event, Range, What};
+use moonlet::store::{Baseline, Event, More, Range, What};
 
 use crate::feed::{Away, Child, Data, Frame, Past, Point, Row};
 use crate::panel::{self, Act, Sort, View};
@@ -25,15 +25,30 @@ fn key(kind: Kind, place: &str, name: &str) -> Key {
 
 fn row(key: Key, cpu: f64, mem: u64, usual_mem: f64) -> Row {
     let pid = 100 + cpu as u32;
+    let docker = key.kind == Kind::Docker;
     Row {
-        usage: Usage { key, cpu, mem, io: 0.0, net: 0.0, procs: 1 },
+        usage: Usage { key, cpu, mem, procs: 1, ..Default::default() },
         usual: Some(Baseline {
             cpu: Range { lo: 0.0, hi: 60.0 },
             mem: Range { lo: usual_mem / 2.0, hi: usual_mem },
             minutes: 600,
             ..Default::default()
         }),
-        procs: vec![Child { id: ProcId { pid, created: 7 }, name: "node.exe".into(), cpu, mem }],
+        procs: if docker {
+            Vec::new()
+        } else {
+            vec![Child {
+                id: ProcId { pid, created: 7 },
+                name: "node.exe".into(),
+                cpu,
+                mem,
+                gpu: 0.0,
+                vram: 0,
+                ports: Vec::new(),
+                priority: 8,
+            }]
+        },
+        more: More::default(),
     }
 }
 
@@ -58,8 +73,14 @@ fn data() -> Data {
         who: None,
     };
     let frame = Frame {
-        totals: Totals { cpu: 18.0, mem_used: 16 * GB, mem_total: 32 * GB },
-        rates: Rates { gpu: 5.0, disk: 3.0, net: 2_000_000.0, disk_name: "C:".into() },
+        totals: Totals {
+            cpu: 18.0,
+            mem_used: 16 * GB,
+            mem_total: 32 * GB,
+            commit_used: 40 * GB,
+            commit_total: 64 * GB,
+        },
+        rates: Rates { gpu: 5.0, disk: 3.0, net: 2_000_000.0, disk_name: "C:".into(), ..Default::default() },
         rows,
     };
     let past = Past {
@@ -76,7 +97,7 @@ fn data() -> Data {
         usual: Some((Range { lo: 5.0, hi: 30.0 }, Range { lo: 40.0, hi: 60.0 })),
         ..Default::default()
     };
-    Data { now: Some((Instant::now(), t, Arc::new(frame))), past: Arc::new(past) }
+    Data { now: Some((Instant::now(), t, Arc::new(frame))), past: Arc::new(past), inside: None }
 }
 
 #[derive(Default)]
@@ -84,6 +105,8 @@ struct Seen {
     settings: Settings,
     view: View,
     ended: Vec<ProcId>,
+    slowed: Vec<(ProcId, bool)>,
+    stopped: Vec<String>,
     collapsed: bool,
 }
 
@@ -94,9 +117,11 @@ fn big<'a>(data: &'a Data, seen: &'a RefCell<Seen>) -> Harness<'a> {
         .with_context_setup(crate::theme::install)
         .build_ui(move |ui| {
             let mut s = seen.borrow_mut();
-            let Seen { settings, view, ended, collapsed } = &mut *s;
+            let Seen { settings, view, ended, slowed, stopped, collapsed } = &mut *s;
             match panel::ui(ui, data, settings, view) {
                 Some(Act::End(ids)) => ended.extend(ids),
+                Some(Act::Slow(ids, on)) => slowed.extend(ids.into_iter().map(|id| (id, on))),
+                Some(Act::Stop(_, ids)) => stopped.extend(ids),
                 Some(Act::Collapse) => *collapsed = true,
                 None => {}
             }
@@ -259,4 +284,106 @@ fn 은행_보안_프로그램을_모으고_반복해서_켜지는_것을_알린�
     h.get_by_label("은행 보안 프로그램 IPinside").click();
     h.run();
     assert_eq!(seen.borrow().view.open, Some(key(Kind::App, moonlet::bank::PLACE, "IPinside")));
+}
+
+/// 쉬는 서버 하나와 컨테이너 하나를 더한 화면.
+fn more_data() -> Data {
+    let mut data = data();
+    let (at, t, frame) = data.now.take().unwrap();
+    let mut frame = Frame::clone(&frame);
+    let mut idle = row(key(Kind::Dev, "blog", "web Vite"), 0.0, GB, 2000.0);
+    idle.procs[0].id.pid = 4242;
+    idle.procs[0].priority = 6;
+    idle.more = More { ports: vec![5173], started: Some(t - 9000), quiet: Some(t - 7200), containers: Vec::new() };
+    let mut redis = row(key(Kind::Docker, "blog", "redis"), 0.5, GB / 50, 100.0);
+    redis.more = More { ports: vec![6379], started: Some(t - 600), quiet: None, containers: vec!["abc".into()] };
+    frame.rows.extend([idle, redis]);
+    data.now = Some((at, t, Arc::new(frame)));
+    data.inside = Some(Arc::new((
+        key(Kind::Docker, "blog", "redis"),
+        Some(vec![moonlet::docker::Inner { name: "redis-server".into(), mem: GB / 60 }]),
+    )));
+    let mut past = Past::clone(&data.past);
+    past.docker = true;
+    past.drives = vec![
+        moonlet::drive::Drive { name: "C:".into(), free: 4 * GB, total: 500 * GB },
+        moonlet::drive::Drive { name: "D:".into(), free: 900 * GB, total: 2000 * GB },
+    ];
+    data.past = Arc::new(past);
+    data
+}
+
+#[test]
+fn 이름과_포트와_pid로_찾고_esc로_끝낸다() {
+    let (data, seen) = (more_data(), RefCell::new(Seen::default()));
+    let mut h = big(&data, &seen);
+    for (word, found) in [("5173", "blog web Vite"), ("4242", "blog web Vite"), ("REDIS", "blog redis")] {
+        h.get_by_label("찾기").focus();
+        h.run();
+        h.get_by_label("찾기").type_text(word);
+        h.run();
+        assert_eq!(seen.borrow().view.search, word);
+        assert!(h.query_by_label(found).is_some(), "{word}");
+        assert!(h.query_by_label("Browser").is_none(), "{word}");
+        h.key_press(eframe::egui::Key::Escape);
+        h.run();
+        assert!(seen.borrow().view.search.is_empty() && !seen.borrow().collapsed);
+        assert!(h.query_by_label("Browser").is_some());
+    }
+}
+
+#[test]
+fn 쉬는_작업만_모은다() {
+    let (data, seen) = (more_data(), RefCell::new(Seen::default()));
+    let mut h = big(&data, &seen);
+    press(&mut h, "쉬는 작업");
+    assert!(h.query_by_label("blog web Vite").is_some());
+    assert!(h.query_by_label("shop api").is_none() && h.query_by_label("blog redis").is_none());
+}
+
+#[test]
+fn 우선순위를_낮추고_되돌린다() {
+    let (data, seen) = (more_data(), RefCell::new(Seen::default()));
+    let mut h = big(&data, &seen);
+    press(&mut h, "shop api");
+    press(&mut h, "우선순위 낮추기");
+    press(&mut h, "blog web Vite");
+    press(&mut h, "우선순위 되돌리기");
+    let id = |pid| ProcId { pid, created: 7 };
+    assert_eq!(seen.borrow().slowed, [(id(103), true), (id(4242), false)]);
+}
+
+#[test]
+fn 컨테이너는_한_번_더_확인한_뒤에_멈춘다() {
+    let (data, seen) = (more_data(), RefCell::new(Seen::default()));
+    let mut h = big(&data, &seen);
+    press(&mut h, "blog redis");
+    assert!(h.query_by_label("우선순위 낮추기").is_none());
+    press(&mut h, "컨테이너 멈추기");
+    assert!(seen.borrow().stopped.is_empty());
+    press(&mut h, "멈추기");
+    assert_eq!(seen.borrow().stopped, ["abc"]);
+}
+
+#[test]
+fn 줄을_펼친_동안에는_순서가_바뀌지_않는다() {
+    let (before, mut after, seen) = (more_data(), more_data(), RefCell::new(Seen::default()));
+    let (at, t, frame) = after.now.take().unwrap();
+    let mut frame = Frame::clone(&frame);
+    frame.rows.iter_mut().find(|r| r.usage.key.place == "blog").unwrap().usage.cpu = 90.0;
+    after.now = Some((at, t, Arc::new(frame)));
+    let shop_first =
+        |h: &Harness<'_>| h.get_by_label("shop api").rect().top() < h.get_by_label("blog web Vite").rect().top();
+
+    let mut h = big(&before, &seen);
+    press(&mut h, "CPU순");
+    press(&mut h, "shop api");
+    assert!(shop_first(&h));
+    drop(h);
+    let mut h = big(&after, &seen);
+    h.run();
+    assert!(shop_first(&h));
+    press(&mut h, "shop api");
+    h.run();
+    assert!(!shop_first(&h));
 }

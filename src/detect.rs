@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use anyhow::Result;
 
+use crate::drive::Drive;
 use crate::group::{Key, Kind, Usage};
 use crate::store::{Baseline, Event, Store, What, mb};
 use crate::usual::Usual;
@@ -47,6 +48,8 @@ pub struct Detector {
     /// 분마다의 메모리(MB). 계속 느는지 볼 때 쓴다.
     memory: HashMap<Key, VecDeque<f64>>,
     restarts: HashMap<Key, Restarts>,
+    /// 거의 찬 드라이브마다 남긴 일과 가장 적었을 때 남은 GB.
+    full: HashMap<String, (i64, f64)>,
 }
 
 impl Detector {
@@ -169,6 +172,41 @@ impl Detector {
         Ok(())
     }
 
+    pub fn space(&mut self, store: &mut Store, t: i64, drives: &[Drive]) -> Result<()> {
+        for d in drives {
+            let free = d.free_gb();
+            match self.full.get_mut(&d.name) {
+                None if d.low() => {
+                    let id = store.open_event(&Event {
+                        item: None,
+                        what: What::Space,
+                        start: t,
+                        end: None,
+                        usual_hi: None,
+                        first: free,
+                        peak: free,
+                        who: Some(d.name.clone()),
+                    })?;
+                    self.full.insert(d.name.clone(), (id, free));
+                }
+                None => {}
+                Some((id, least)) => {
+                    let less = free < *least;
+                    *least = least.min(free);
+                    // 경계에서 오르내릴 때마다 새 일이 되지 않게 조금 더 비워져야 닫는다.
+                    let end = (!d.low() && free > *least + 2.0).then_some(t);
+                    if less || end.is_some() {
+                        store.update_event(*id, *least, None, end)?;
+                    }
+                    if end.is_some() {
+                        self.full.remove(&d.name);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn restarted(&mut self, store: &mut Store, t: i64, counts: &[(Key, i64)]) -> Result<()> {
         for (key, n) in counts {
             let Some(r) = self.restarts.get_mut(key) else {
@@ -248,7 +286,7 @@ mod tests {
     }
 
     fn usage(k: &Key, cpu: f64, mem_mb: f64) -> Usage {
-        Usage { key: k.clone(), cpu, mem: (mem_mb * MB) as u64, io: 0.0, net: 0.0, procs: 1 }
+        Usage { key: k.clone(), cpu, mem: (mem_mb * MB) as u64, procs: 1, ..Default::default() }
     }
 
     /// 두 시간 동안 CPU 2%, 메모리 1000MB를 쓴 기록.
@@ -349,6 +387,33 @@ mod tests {
         }
         let got: Vec<_> = s.events(0, 9999).unwrap().iter().map(|e| (e.start, e.end, e.first, e.peak)).collect();
         assert_eq!(got, [(5000, Some(5000), 6.0, 7.0), (60, Some(600), 2.0, 6.0)]);
+    }
+
+    #[test]
+    fn 드라이브가_거의_차면_남기고_비우면_닫는다() {
+        let mut s = Store::init(Connection::open_in_memory().unwrap()).unwrap();
+        let mut d = Detector::default();
+        for (t, gb) in [(0, 20u64), (60, 9), (120, 4), (180, 8), (240, 30)] {
+            let c = Drive { name: "C:".into(), free: gb << 30, total: 500 << 30 };
+            d.space(&mut s, t, &[c]).unwrap();
+        }
+        let got: Vec<_> = s.events(0, 999).unwrap().iter().map(|e| (e.start, e.end, e.first, e.peak)).collect();
+        assert_eq!(got, [(60, Some(240), 9.0, 4.0)]);
+    }
+
+    #[test]
+    fn 일하지_않은_지_얼마나_됐는지_안다() {
+        let k = key("web Vite");
+        let mut s = Store::init(Connection::open_in_memory().unwrap()).unwrap();
+        let t0 = (now() / 60 - 100) * 60;
+        for i in 0..100 {
+            let m = Minute { cpu: if i == 30 { 4.0 } else { 0.1 }, ..Default::default() };
+            s.put_minute(t0 + i * 60, &TotalMinute::default(), &[(k.clone(), m)]).unwrap();
+        }
+        assert_eq!(s.quiet_since(&k, t0).unwrap(), Some(t0 + 31 * 60));
+        // 다시 켠 뒤에는 앞에 켰을 때 일한 것을 세지 않는다.
+        assert_eq!(s.quiet_since(&k, t0 + 50 * 60).unwrap(), Some(t0 + 50 * 60));
+        assert_eq!(s.quiet_since(&key("없음"), t0).unwrap(), None);
     }
 
     #[test]

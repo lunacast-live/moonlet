@@ -6,13 +6,14 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use moonlet::sample::ProcId;
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HWND, POINT, RECT};
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
     MonitorFromWindow,
 };
 use windows_sys::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess,
+    BELOW_NORMAL_PRIORITY_CLASS, GetPriorityClass, GetProcessTimes, NORMAL_PRIORITY_CLASS, OpenProcess,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_TERMINATE, SetPriorityClass, TerminateProcess,
 };
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -151,13 +152,28 @@ unsafe extern "system" fn styles(hwnd: HWND, msg: u32, w: usize, l: isize, _: us
 
 /// 끝낸 개수를 돌려준다. PID가 다시 쓰였을 수 있어 생성 시각까지 같은 것만 끝낸다.
 pub fn end(ids: &[ProcId]) -> usize {
-    ids.iter().filter(|id| end_one(id)).count()
+    // SAFETY: `with`가 살아 있는 핸들을 넘긴다.
+    ids.iter().filter(|id| with(id, PROCESS_TERMINATE, |p| unsafe { TerminateProcess(p, 1) != 0 })).count()
 }
 
-fn end_one(id: &ProcId) -> bool {
+/// 보통 우선순위의 프로세스를 한 단계 낮추거나, 낮춘 것을 되돌린다. 바꾼 개수를 돌려준다.
+/// 프로그램이 스스로 정한 다른 우선순위는 건드리지 않는다. 낮춘 뒤에 켜는 하위 프로세스도 낮게 시작한다.
+pub fn slow(ids: &[ProcId], on: bool) -> usize {
+    let (from, to) = if on {
+        (NORMAL_PRIORITY_CLASS, BELOW_NORMAL_PRIORITY_CLASS)
+    } else {
+        (BELOW_NORMAL_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS)
+    };
+    // SAFETY: `with`가 살아 있는 핸들을 넘긴다.
+    let one = |p: HANDLE| unsafe { GetPriorityClass(p) == from && SetPriorityClass(p, to) != 0 };
+    ids.iter().filter(|id| with(id, PROCESS_SET_INFORMATION, one)).count()
+}
+
+/// 생성 시각까지 같은 프로세스에만 `act`를 한다.
+fn with(id: &ProcId, access: u32, act: impl Fn(HANDLE) -> bool) -> bool {
     // SAFETY: 연 핸들은 이 함수에서 닫고, 결과는 지역 변수로 받는다.
     unsafe {
-        let process = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, id.pid);
+        let process = OpenProcess(access | PROCESS_QUERY_LIMITED_INFORMATION, 0, id.pid);
         if process.is_null() {
             return false;
         }
@@ -165,7 +181,7 @@ fn end_one(id: &ProcId) -> bool {
         let (mut created, mut a, mut b, mut c) = (zero, zero, zero, zero);
         let known = GetProcessTimes(process, &mut created, &mut a, &mut b, &mut c) != 0;
         let created = i64::from(created.dwHighDateTime) << 32 | i64::from(created.dwLowDateTime);
-        let done = known && created == id.created && TerminateProcess(process, 1) != 0;
+        let done = known && created == id.created && act(process);
         CloseHandle(process);
         done
     }
@@ -203,6 +219,9 @@ mod tests {
         let id = found.procs.iter().find(|p| p.id.pid == child.id()).unwrap().id;
         assert_eq!(end(&[ProcId { created: id.created + 1, ..id }]), 0);
         assert!(child.try_wait().unwrap().is_none());
+        // 낮추고 되돌린다. 이미 그 상태면 아무것도 하지 않는다.
+        assert_eq!([slow(&[id], true), slow(&[id], true)], [1, 0]);
+        assert_eq!([slow(&[id], false), slow(&[id], false)], [1, 0]);
         assert_eq!(end(&[id]), 1);
         child.wait().unwrap();
     }
