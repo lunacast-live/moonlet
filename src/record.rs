@@ -6,9 +6,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 
 use crate::away::Away;
+use crate::churn::Churn;
 use crate::detect::Detector;
 use crate::docker;
-use crate::group::{DOCKER_SELF, Grouper, Key, Kind, Usage};
+use crate::group::{self, DOCKER_SELF, Grouper, Key, Kind, Usage};
 use crate::pdh::{Counters, Rates};
 use crate::sample::{Sampler, Totals};
 use crate::store::{self, Live, LiveItem, Minute, Store, TotalMinute, mb};
@@ -69,6 +70,7 @@ pub fn run() -> Result<()> {
     let mut minute_at = store::now() / 60;
     let mut learned = Instant::now();
     let mut away = Away::default();
+    let mut churn = Churn::default();
     let me = std::process::id();
 
     for n in 0u64.. {
@@ -108,10 +110,13 @@ pub fn run() -> Result<()> {
         let Some(sample) = sampled else {
             // 처음이거나 절전에서 깨어났다. 앞뒤를 이어 붙이지 않는다.
             recent.clear();
+            churn.skip();
             std::thread::sleep(TICK);
             continue;
         };
-        let mut usages = grouper.group(&sample.procs)?;
+        let keys = grouper.keys(&sample.procs)?;
+        churn.step(&mut store, t, &sample.procs, &keys)?;
+        let mut usages = group::sum(&sample.procs, &keys);
         let snapshot = containers.lock().map(|s| s.clone()).unwrap_or_default();
         let docker_on = snapshot.fresh();
         if docker_on {

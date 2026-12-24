@@ -231,3 +231,32 @@ fn 접힌_창은_모양마다_누르면_펼쳐진다() {
         assert!(clicked.into_inner(), "{shape:?}");
     }
 }
+
+#[test]
+fn 은행_보안_프로그램을_모으고_반복해서_켜지는_것을_알린다() {
+    let mut data = data();
+    let (at, t, frame) = data.now.take().unwrap();
+    let mut frame = Frame::clone(&frame);
+    frame.rows.push(row(key(Kind::App, moonlet::bank::PLACE, "IPinside"), 0.1, GB / 100, 100.0));
+    data.now = Some((at, t, Arc::new(frame)));
+    let mut past = Past::clone(&data.past);
+    past.unseen = None;
+    past.events = vec![Event {
+        item: Some(key(Kind::App, "", "Lights")),
+        what: What::Relaunched,
+        start: t - 900,
+        end: None,
+        usual_hi: None,
+        first: 30.0,
+        peak: 30.0,
+        who: Some("Helper".into()),
+    }];
+    data.past = Arc::new(past);
+    let seen = RefCell::new(Seen::default());
+    let mut h = big(&data, &seen);
+    h.run();
+    h.get_by_label("Lights: Helper 프로그램이 바로 꺼지고 다시 켜지기를 반복함(1분에 약 30번)");
+    h.get_by_label("은행 보안 프로그램 IPinside").click();
+    h.run();
+    assert_eq!(seen.borrow().view.open, Some(key(Kind::App, moonlet::bank::PLACE, "IPinside")));
+}

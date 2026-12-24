@@ -104,13 +104,24 @@ pub enum What {
     Net,
     Io,
     Restarted,
+    /// 같은 프로그램이 켜지자마자 꺼지기를 되풀이한다. `peak`는 1분에 켜진 횟수, `who`는 그 프로그램이다.
+    Relaunched,
     PcCpu,
     PcMemory,
 }
 
 impl What {
-    pub const ALL: [What; 8] =
-        [What::Cpu, What::Memory, What::Growing, What::Net, What::Io, What::Restarted, What::PcCpu, What::PcMemory];
+    pub const ALL: [What; 9] = [
+        What::Cpu,
+        What::Memory,
+        What::Growing,
+        What::Net,
+        What::Io,
+        What::Restarted,
+        What::Relaunched,
+        What::PcCpu,
+        What::PcMemory,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -120,6 +131,7 @@ impl What {
             What::Net => "net",
             What::Io => "io",
             What::Restarted => "restarted",
+            What::Relaunched => "relaunched",
             What::PcCpu => "pc_cpu",
             What::PcMemory => "pc_memory",
         }
@@ -139,7 +151,7 @@ pub struct Event {
     pub usual_hi: Option<f64>,
     pub first: f64,
     pub peak: f64,
-    /// PC 전체가 바빴을 때 그 시간에 가장 많이 쓴 것들.
+    /// PC 전체가 바빴을 때 그 시간에 가장 많이 쓴 것들. 되풀이해 켜진 일에서는 켜진 프로그램.
     pub who: Option<String>,
 }
 

@@ -88,6 +88,7 @@ fn reason(e: &Event, frame: Option<&Frame>) -> Why {
         What::PcCpu => (frame.map_or(e.peak, |f| f.totals.cpu), ask::pct),
         What::PcMemory => (frame.map_or(e.peak, |f| mem_pct(&f.totals)), ask::pct),
         What::Restarted => (e.peak, |v| format!("{v:.0}번")),
+        What::Relaunched => (e.peak, |v| format!("1분 {v:.0}번")),
     };
     let label = match e.what {
         What::Cpu | What::PcCpu => "CPU",
@@ -96,8 +97,10 @@ fn reason(e: &Event, frame: Option<&Frame>) -> Why {
         What::Net => "네트워크",
         What::Io => "디스크",
         What::Restarted => "다시 시작",
+        What::Relaunched => "계속 꺼졌다 켜짐",
     };
     let usual = match (e.what, e.usual_hi) {
+        (What::Relaunched, _) => label.to_owned(),
         (What::Growing, _) => format!("{label}, {}에서 계속 늘어남", ask::gb(e.first)),
         (What::Net | What::Io, Some(h)) => format!("{label}, 평소 {} 이하", rate(h)),
         (_, Some(h)) => format!("{label}, 평소 {} 이하", show(h)),

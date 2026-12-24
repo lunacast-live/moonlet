@@ -7,6 +7,7 @@ use jiff::tz::TimeZone;
 use jiff::{Timestamp, ToSpan, ZonedDateTime, civil};
 use rusqlite::params;
 
+use crate::bank;
 use crate::group::{Key, Kind};
 use crate::store::{self, Baseline, Event, Live, LiveItem, Store, What, mb};
 use crate::usual::Usual;
@@ -71,6 +72,13 @@ pub fn now() -> Result<String> {
     if !dev.is_empty() {
         writeln!(out, "\n실행 중인 개발 작업과 컨테이너")?;
         for i in dev {
+            writeln!(out, "- {}", item(i))?;
+        }
+    }
+    let bank: Vec<&LiveItem> = live.items.iter().filter(|i| i.usage.key.place == bank::PLACE).collect();
+    if !bank.is_empty() {
+        writeln!(out, "\n켜져 있는 은행 보안 프로그램")?;
+        for i in bank {
             writeln!(out, "- {}", item(i))?;
         }
     }
@@ -358,8 +366,13 @@ fn stale(live: &Live, t: i64) -> Option<String> {
 }
 
 fn describe(e: &Event) -> String {
-    let by = e.who.as_ref().map(|w| format!(". 많이 쓴 것: {w}")).unwrap_or_default();
-    format!("[{}] {}{by}", when(e), what(e))
+    format!("[{}] {}{}", when(e), what(e), most(e))
+}
+
+/// 그 시간에 많이 쓴 것. 없으면 비어 있다.
+pub fn most(e: &Event) -> String {
+    let who = e.who.as_ref().filter(|_| e.what != What::Relaunched);
+    who.map(|w| format!(". 많이 쓴 것: {w}")).unwrap_or_default()
 }
 
 /// 무슨 일이었는가.
@@ -374,6 +387,11 @@ pub fn what(e: &Event) -> String {
         What::Net => format!("{who}: 네트워크 최고 {}{}", rate(e.peak), usual(rate)),
         What::Io => format!("{who}: 디스크 최고 {}{}", rate(e.peak), usual(rate)),
         What::Restarted => format!("{who}: 컨테이너가 다시 시작됨(누적 {:.0}번)", e.peak),
+        What::Relaunched => format!(
+            "{who}: {} 프로그램이 바로 꺼지고 다시 켜지기를 반복함(1분에 약 {:.0}번)",
+            e.who.as_deref().unwrap_or("같은"),
+            e.peak
+        ),
         What::PcCpu => format!("PC 전체: CPU 최고 {}", pct(e.peak)),
         What::PcMemory => format!("PC 전체: 메모리 최고 {}", pct(e.peak)),
     }

@@ -7,8 +7,9 @@ use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
+use crate::bank;
 use crate::role::{self, Role};
-use crate::sample::{Proc, ProcId};
+use crate::sample::{Proc, ProcId, image_path};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -49,7 +50,7 @@ pub const DOCKER_SELF: &str = "도커와 WSL";
 #[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 pub struct Key {
     pub kind: Kind,
-    /// worktree나 저장소. 앱과 시스템은 비어 있다.
+    /// worktree나 저장소. 은행 보안 프로그램도 한곳에 모은다. 다른 앱과 시스템은 비어 있다.
     pub place: String,
     pub name: String,
 }
@@ -77,6 +78,7 @@ struct Meta {
     place: String,
     package: Option<String>,
     windows: bool,
+    bank: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -131,12 +133,12 @@ impl Grouper {
                 (Some(d), Role::Task(_)) => role::owner(d, &args, place.as_ref()),
                 _ => None,
             };
-            let windows = exe.is_none_or(|e| {
-                let e = e.to_string_lossy().to_ascii_lowercase();
-                e.is_empty() || e.contains(r":\windows\")
-            });
+            let path = image_path(p.id.pid).unwrap_or_default().to_lowercase();
+            // 위치가 없는 것은 커널이 만든 프로세스다. Defender는 Windows 폴더 밖에 있다.
+            let windows = !path.contains('\\') || in_windows(&path) || path.contains(r"\windows defender");
+            let bank = bank::product(&path);
             let place = place.map_or_else(String::new, |at| at.label);
-            self.metas.insert(p.id, Meta { role, place, package, windows });
+            self.metas.insert(p.id, Meta { role, place, package, windows, bank });
         }
         Ok(())
     }
@@ -175,6 +177,13 @@ impl Grouper {
                 _ => {}
             }
         }
+        let banking = |q: &Proc| {
+            let name = meta(q)?.bank?;
+            Some(Key { kind: Kind::App, place: bank::PLACE.into(), name: name.into() })
+        };
+        if let Some(key) = banking(p) {
+            return key;
+        }
         let lower = p.name.to_ascii_lowercase();
         if ["vmmem", "com.docker", "docker desktop", "wslservice", "wslhost"].iter().any(|n| lower.starts_with(n)) {
             return Key { kind: Kind::System, place: String::new(), name: DOCKER_SELF.into() };
@@ -182,10 +191,11 @@ impl Grouper {
         // 개발 작업이 아니면 Windows 것이 아닌 가장 위 조상의 이름으로 묶는다.
         let own = |q: &&&Proc| meta(q).is_some_and(|m| !m.windows);
         match chain.iter().take_while(|q| q.id.pid != 4).filter(own).last() {
-            Some(top) => {
+            // 은행 프로그램이 다른 폴더에서 띄운 것도 함께 묶는다.
+            Some(top) => banking(top).unwrap_or_else(|| {
                 let name = top.name.strip_suffix(".exe").unwrap_or(&top.name).to_owned();
                 Key { kind: Kind::App, place: String::new(), name }
-            }
+            }),
             None => Key { kind: Kind::System, place: String::new(), name: windows(&lower).into() },
         }
     }
@@ -207,6 +217,11 @@ pub fn sum(procs: &[Proc], keys: &[Key]) -> Vec<Usage> {
         u.procs += 1;
     }
     out.into_values().collect()
+}
+
+/// `\device\harddiskvolume3\windows\...`처럼 볼륨 바로 아래의 Windows 폴더인가.
+fn in_windows(path: &str) -> bool {
+    path.split('\\').nth(3) == Some("windows")
 }
 
 /// Windows 가운데 따로 봐야 원인을 알 수 있는 것만 나눈다.

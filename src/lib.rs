@@ -2,6 +2,8 @@
 
 pub mod ask;
 pub mod away;
+pub mod bank;
+pub mod churn;
 pub mod detect;
 pub mod docker;
 pub mod group;

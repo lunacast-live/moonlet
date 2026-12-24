@@ -7,6 +7,7 @@ use eframe::egui::{
     WidgetInfo, pos2, vec2,
 };
 use moonlet::ask;
+use moonlet::bank;
 use moonlet::detect;
 use moonlet::group::{Key, Kind};
 use moonlet::sample::ProcId;
@@ -355,8 +356,7 @@ fn events(ui: &mut Ui, all: &[Event], none: &str, past: &Past, v: &mut View) {
     }
     let count = if v.more_events { all.len() } else { FEW_EVENTS };
     for e in all.iter().take(count) {
-        let who = e.who.as_ref().map(|w| format!(". 많이 쓴 것: {w}")).unwrap_or_default();
-        let said = format!("{}{who}", ask::what(e));
+        let said = format!("{}{}", ask::what(e), ask::most(e));
         let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::click());
         r.widget_info(|| WidgetInfo::labeled(Role::Button, true, &said));
         let p = ui.painter();
@@ -484,9 +484,9 @@ fn tag(p: &egui::Painter, rect: Rect, x: f32, s: &str, color: Color32) {
 
 fn section(k: &Key) -> &str {
     match k.kind {
+        _ if !k.place.is_empty() => &k.place,
         Kind::App => "앱",
         Kind::System => "시스템",
-        _ if !k.place.is_empty() => &k.place,
         Kind::Agent => "클로드 세션",
         Kind::Docker => "도커",
         Kind::Dev => "그 밖의 개발 작업",
@@ -592,10 +592,10 @@ fn list(ui: &mut Ui, past: &Past, v: &mut View, frame: Option<&Frame>, now: i64,
             names.push(n);
         }
     }
-    // 앱과 시스템은 아래에 둔다. 다만 평소와 다른 것이 있으면 먼저 보인다.
+    // 개발 작업이 아닌 것은 아래에 둔다. 다만 평소와 다른 것이 있으면 먼저 보인다.
     names.sort_by_key(|n| {
         let odd = v.sort == Sort::Odd && rows.iter().any(|r| section(&r.usage.key) == *n && over(r) > 0.0);
-        if odd { 0 } else { ["앱", "시스템"].iter().position(|x| x == n).map_or(1, |i| i + 2) }
+        if odd { 0 } else { [bank::PLACE, "앱", "시스템"].iter().position(|x| x == n).map_or(1, |i| i + 2) }
     });
     for name in names {
         let mine: Vec<&Row> = rows.iter().copied().filter(|r| section(&r.usage.key) == name).collect();

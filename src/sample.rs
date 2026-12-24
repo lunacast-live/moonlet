@@ -3,8 +3,8 @@
 //! 구조체 배치는 System Informer의 phnt 헤더(MIT)를 따른다. 메모리는 작업 관리자의
 //! 「메모리」와 같은 비공개 작업 집합이다.
 
-use std::collections::HashMap;
-use std::time::Instant;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use windows_sys::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
@@ -231,6 +231,55 @@ impl Sampler {
         }
         Ok(out)
     }
+}
+
+/// `parent`가 켠 `name` 가운데 `during` 동안 켜졌다가 꺼진 것의 수. 그동안 이 스레드를 붙잡는다.
+pub fn count_brief(parent: u32, name: &str, during: Duration) -> Result<u32> {
+    /// 0.1초 만에 꺼지는 것도 놓치지 않을 간격.
+    const GAP: Duration = Duration::from_millis(25);
+    let mut sampler = Sampler::new();
+    let mut read = || -> Result<HashSet<ProcId>> {
+        let all = sampler.read_processes()?.into_iter();
+        Ok(all.filter(|r| r.parent_pid == parent && r.name == name).map(|r| r.id).collect())
+    };
+    let old = read()?;
+    let mut alive = HashSet::new();
+    let mut count = 0;
+    let end = Instant::now() + during;
+    while Instant::now() < end {
+        std::thread::sleep(GAP);
+        let now = read()?;
+        count += alive.difference(&now).count() as u32;
+        alive = now.difference(&old).copied().collect();
+    }
+    Ok(count)
+}
+
+/// 실행 파일의 위치. `\Device\HarddiskVolume3\...` 모양이다.
+///
+/// 프로세스를 열지 않으므로 시스템 권한으로 도는 서비스의 위치도 관리자 권한 없이 읽는다.
+pub fn image_path(pid: u32) -> Option<String> {
+    #[repr(C)]
+    struct Query {
+        pid: usize,
+        name: UnicodeString,
+    }
+    /// SYSTEM_INFORMATION_CLASS의 SystemProcessIdInformation.
+    const PROCESS_ID_INFORMATION: i32 = 88;
+    let mut text = vec![0u16; 2048];
+    let name = UnicodeString { length: 0, maximum_length: 4096, buffer: text.as_mut_ptr() };
+    let mut q = Query { pid: pid as usize, name };
+    // SAFETY: 버퍼의 실제 크기를 함께 넘기고, 버퍼는 이 함수가 끝날 때까지 살아 있다.
+    let status = unsafe {
+        NtQuerySystemInformation(
+            PROCESS_ID_INFORMATION,
+            (&raw mut q).cast(),
+            size_of::<Query>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    let len = q.name.length as usize / 2;
+    (status >= 0 && len > 0).then(|| String::from_utf16_lossy(&text[..len.min(text.len())]))
 }
 
 fn system_times() -> Result<(u64, u64)> {

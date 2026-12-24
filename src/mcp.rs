@@ -57,7 +57,7 @@ impl Moonlet {
     }
 
     #[tool(
-        description = "최근에 평소와 달랐던 일을 본다. CPU나 메모리가 평소보다 높았던 작업, 계속 늘기만 한 메모리, 컨테이너의 통신 급증과 재시작, 기록이 없는 시간이 나온다.",
+        description = "최근에 평소와 달랐던 일을 본다. CPU나 메모리가 평소보다 높았던 작업, 계속 늘기만 한 메모리, 컨테이너의 통신 급증과 재시작, 바로 꺼지고 다시 켜지기를 반복하는 프로그램, 기록이 없는 시간이 나온다.",
         annotations(read_only_hint = true)
     )]
     fn what_happened(&self, Parameters(p): Parameters<Hours>) -> Answer {
