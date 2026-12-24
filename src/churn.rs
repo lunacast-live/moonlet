@@ -72,7 +72,7 @@ impl Churn {
             let by_pid: HashMap<u32, &Proc> = procs.iter().map(|p| (p.id.pid, p)).collect();
             for (p, key) in fresh {
                 let parent = by_pid.get(&p.parent_pid).filter(|up| up.id.created <= p.id.created);
-                if let Some(up) = parent.filter(|up| counts(up, key)) {
+                if let Some(up) = parent.filter(|up| counts(up, p, key)) {
                     let track = self.tracks.entry((up.id, p.name.clone())).or_insert_with(|| Track {
                         key: key.clone(),
                         since: t,
@@ -175,10 +175,12 @@ fn probe(parent: u32, name: &str) -> Receiver<u32> {
     answer
 }
 
-/// 개발 도구와 코딩 에이전트, 셸은 짧은 프로그램을 쉬지 않고 켜는 것이 정상이다.
-fn counts(parent: &Proc, key: &Key) -> bool {
+/// 개발 도구와 코딩 에이전트, 셸은 짧은 프로그램을 쉬지 않고 켜는 것이 정상이다. `docker` 명령은 도커가
+/// 켜져 있는 동안 여러 프로그램이 상태를 물으려고 계속 부른다.
+fn counts(parent: &Proc, child: &Proc, key: &Key) -> bool {
     let lower = parent.name.to_ascii_lowercase();
     matches!(key.kind, Kind::App | Kind::System)
+        && !child.name.eq_ignore_ascii_case("docker.exe")
         && !["claude.exe", "cmd.exe"].contains(&lower.as_str())
         && role::role(&parent.name, None, &[]) == Role::None
 }
@@ -273,6 +275,14 @@ mod tests {
         for (parent, kind) in [("bash.exe", Kind::App), ("claude.exe", Kind::App), ("cargo.exe", Kind::Dev)] {
             Pc::new(parent, kind, never).run(15, 1);
         }
+    }
+
+    #[test]
+    fn 도커_명령을_되풀이해서_부르는_것은_정상이다() {
+        let key = Key { kind: Kind::App, place: String::new(), name: "Docker Desktop".into() };
+        let parent = proc(10, 4, "com.docker.backend.exe");
+        assert!(!counts(&parent, &proc(11, 10, "docker.exe"), &key));
+        assert!(counts(&parent, &proc(12, 10, "Helper.exe"), &key));
     }
 
     #[test]
