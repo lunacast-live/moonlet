@@ -601,12 +601,21 @@ fn list(ui: &mut Ui, past: &Past, v: &mut View, frame: Option<&Frame>, now: i64,
         let mine: Vec<&Row> = rows.iter().copied().filter(|r| section(&r.usage.key) == name).collect();
         group(ui, name, &mine, &scale, past, v, now, act);
     }
-    let known: u64 = frame.rows.iter().map(|r| r.usage.mem).sum();
     if v.tab == Tab::All {
-        let rest = ask::gb(mb(frame.totals.mem_used.saturating_sub(known)));
-        let rect = strip(ui, 48.0);
-        let s = format!("프로세스에 속하지 않는 메모리(커널, 공유, 드라이버): {rest}");
-        fit(ui.painter(), rect.left_center() + vec2(8.0, 4.0), Side::Left, &s, font(14.0, Regular), DIM, rect.width());
+        let mem: u64 = frame.rows.iter().map(|r| r.usage.mem).sum();
+        let mem = ask::gb(mb(frame.totals.mem_used.saturating_sub(mem)));
+        let cpu = frame.totals.cpu - frame.rows.iter().map(|r| r.usage.cpu).sum::<f64>();
+        let mut left = vec![format!("프로세스에 속하지 않는 메모리(커널, 공유, 드라이버): {mem}")];
+        if cpu >= 1.0 {
+            left.push(format!("나누지 못한 CPU(금방 켜졌다 꺼진 프로그램 등): {}", ask::pct(cpu)));
+        }
+        ui.add_space(12.0);
+        for s in left {
+            let rect = strip(ui, 24.0);
+            let at = rect.left_center() + vec2(8.0, 0.0);
+            fit(ui.painter(), at, Side::Left, &s, font(14.0, Regular), DIM, rect.width());
+        }
+        ui.add_space(4.0);
     }
 }
 

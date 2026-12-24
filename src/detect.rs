@@ -32,12 +32,21 @@ struct Reading {
     usual_hi: Option<f64>,
 }
 
+/// 이 안에 또 다시 시작되면 새 일로 적지 않고 앞의 것에 잇는다.
+const RESTART_GAP_SECS: i64 = 600;
+
+struct Restarts {
+    count: i64,
+    /// 마지막으로 남긴 일과 그 시각.
+    last: Option<(i64, i64)>,
+}
+
 #[derive(Default)]
 pub struct Detector {
     watches: HashMap<(Option<Key>, What), Watch>,
     /// 분마다의 메모리(MB). 계속 느는지 볼 때 쓴다.
     memory: HashMap<Key, VecDeque<f64>>,
-    restarts: HashMap<Key, i64>,
+    restarts: HashMap<Key, Restarts>,
 }
 
 impl Detector {
@@ -162,10 +171,20 @@ impl Detector {
 
     pub fn restarted(&mut self, store: &mut Store, t: i64, counts: &[(Key, i64)]) -> Result<()> {
         for (key, n) in counts {
-            if let Some(old) = self.restarts.insert(key.clone(), *n)
-                && *n > old
-            {
-                store.open_event(&Event {
+            let Some(r) = self.restarts.get_mut(key) else {
+                self.restarts.insert(key.clone(), Restarts { count: *n, last: None });
+                continue;
+            };
+            let old = std::mem::replace(&mut r.count, *n);
+            if *n <= old {
+                continue;
+            }
+            let id = match r.last.filter(|(_, at)| t - at <= RESTART_GAP_SECS) {
+                Some((id, _)) => {
+                    store.update_event(id, *n as f64, None, Some(t))?;
+                    id
+                }
+                None => store.open_event(&Event {
                     item: Some(key.clone()),
                     what: What::Restarted,
                     start: t,
@@ -174,8 +193,9 @@ impl Detector {
                     first: old as f64,
                     peak: *n as f64,
                     who: None,
-                })?;
-            }
+                })?,
+            };
+            r.last = Some((id, t));
         }
         Ok(())
     }
@@ -317,6 +337,18 @@ mod tests {
         let mut got = kinds(&s);
         got.sort_by_key(|(w, _)| w.as_str());
         assert_eq!(got, [(What::Net, false), (What::Restarted, true)]);
+    }
+
+    #[test]
+    fn 되풀이해서_다시_시작하는_컨테이너는_한_줄로_잇는다() {
+        let k = Key { kind: Kind::Docker, ..key("api") };
+        let mut s = Store::init(Connection::open_in_memory().unwrap()).unwrap();
+        let mut d = Detector::default();
+        for (t, n) in [(0, 2), (60, 3), (120, 4), (130, 4), (600, 6), (5000, 7)] {
+            d.restarted(&mut s, t, &[(k.clone(), n)]).unwrap();
+        }
+        let got: Vec<_> = s.events(0, 9999).unwrap().iter().map(|e| (e.start, e.end, e.first, e.peak)).collect();
+        assert_eq!(got, [(5000, Some(5000), 6.0, 7.0), (60, Some(600), 2.0, 6.0)]);
     }
 
     #[test]

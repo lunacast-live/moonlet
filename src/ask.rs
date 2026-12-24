@@ -82,6 +82,10 @@ pub fn now() -> Result<String> {
             writeln!(out, "- {}", item(i))?;
         }
     }
+    let left = live.cpu - live.items.iter().map(|i| i.usage.cpu).sum::<f64>();
+    if left >= 1.0 {
+        writeln!(out, "\n어느 프로그램의 것인지 나누지 못한 CPU(금방 켜졌다 꺼진 프로그램 등): {}", pct(left))?;
+    }
     let known: f64 = live.items.iter().map(|i| mb(i.usage.mem)).sum::<f64>() / 1024.0;
     writeln!(out, "\n프로세스에 속하지 않는 메모리(커널, 공유, 드라이버): {:.1}GB", (used - known).max(0.0))?;
     Ok(out)
@@ -386,6 +390,9 @@ pub fn what(e: &Event) -> String {
         What::Growing => format!("{who}: 메모리가 {}에서 {}로 계속 늘었음", gb(e.first), gb(e.peak)),
         What::Net => format!("{who}: 네트워크 최고 {}{}", rate(e.peak), usual(rate)),
         What::Io => format!("{who}: 디스크 최고 {}{}", rate(e.peak), usual(rate)),
+        What::Restarted if e.peak - e.first > 1.0 => {
+            format!("{who}: 컨테이너가 {:.0}번 다시 시작됨(누적 {:.0}번)", e.peak - e.first, e.peak)
+        }
         What::Restarted => format!("{who}: 컨테이너가 다시 시작됨(누적 {:.0}번)", e.peak),
         What::Relaunched => format!(
             "{who}: {} 프로그램이 바로 꺼지고 다시 켜지기를 반복함(1분에 약 {:.0}번)",

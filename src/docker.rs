@@ -107,7 +107,7 @@ async fn read(docker: &mut Option<Docker>, before: &mut HashMap<String, Counter>
         let now = Counter { at: Instant::now(), cpu: cpu(&stats), net: net(&stats), io: io(&stats) };
         if let Some(old) = before.get(&id) {
             let secs = now.at.duration_since(old.at).as_secs_f64().max(0.1);
-            let rate = |a: u64, b: u64| a.saturating_sub(b) as f64 / secs;
+            let rate = |now: u64, old: u64| since(now, old) as f64 / secs;
             snapshot.usages.push(Usage {
                 key: key.clone(),
                 // 다른 프로세스와 같은 기준으로, PC 전체를 100으로 본다.
@@ -128,6 +128,11 @@ async fn read(docker: &mut Option<Docker>, before: &mut HashMap<String, Counter>
     }
     before.retain(|id, _| seen.contains(id));
     Ok(snapshot)
+}
+
+/// 컨테이너가 다시 시작되면 0부터 다시 센다. 그때는 다시 시작한 뒤에 쓴 양만 안다.
+fn since(now: u64, old: u64) -> u64 {
+    now.checked_sub(old).unwrap_or(now)
 }
 
 fn cpu(s: &ContainerStatsResponse) -> u64 {
@@ -155,4 +160,15 @@ fn io(s: &ContainerStatsResponse) -> u64 {
         .filter(|e| e.op.as_deref().is_some_and(|o| o.eq_ignore_ascii_case("read") || o.eq_ignore_ascii_case("write")))
         .map(|e| e.value.unwrap_or(0))
         .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn 다시_시작한_컨테이너도_쓴_만큼_센다() {
+        assert_eq!(since(700, 500), 200);
+        assert_eq!(since(80, 500), 80);
+    }
 }
