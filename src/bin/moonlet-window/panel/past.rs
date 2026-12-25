@@ -287,7 +287,7 @@ fn pane(ui: &mut Ui, rect: Rect, chart: &Chart, all: &[Lane<'_>], data: &Data, v
         let top = |f: fn(&(f64, f64)) -> f64, left: f64| {
             let mut all: Vec<(String, f64)> = units.iter().map(|(u, v)| (u.name(), f(v))).collect();
             if left > 0.0 {
-                all.push(("커널과 드라이버".into(), left));
+                all.push((Unit::Outside.name(), left));
             }
             all.sort_by(|a, b| b.1.total_cmp(&a.1));
             all.truncate(5);

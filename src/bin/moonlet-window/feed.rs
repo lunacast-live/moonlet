@@ -68,17 +68,20 @@ impl Period {
 }
 
 /// 옆에 자세히 열어 둔 것.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Open {
     Unit(Unit),
     Item(Key),
+    /// 묶음 가운데 한 프로그램의 것만. 프로그램별로 볼 때 쓴다. 이렇게 나눈 지난 기록은 없다.
+    Part(Unit, Key),
 }
 
 impl Open {
     pub fn has(&self, key: &Key) -> bool {
         match self {
-            Open::Unit(u) => Unit::of(key) == *u,
+            Open::Unit(u) => u.has(key),
             Open::Item(k) => k == key,
+            Open::Part(..) => false,
         }
     }
 }
@@ -89,6 +92,7 @@ pub struct Child {
     pub name: String,
     pub cpu: f64,
     pub mem: u64,
+    pub io: f64,
     pub gpu: f64,
     pub vram: u64,
     pub ports: Vec<u16>,
@@ -108,6 +112,21 @@ pub struct Frame {
     pub totals: Totals,
     pub rates: Rates,
     pub rows: Vec<Row>,
+}
+
+impl Frame {
+    /// 어느 프로세스의 것도 아닌 메모리.
+    pub fn outside(&self) -> u64 {
+        self.totals.mem_used.saturating_sub(self.rows.iter().map(|r| r.usage.mem).sum())
+    }
+
+    /// `outside`를 아는 만큼 나눈 것. 더하면 `outside`와 같다.
+    pub fn outside_parts(&self) -> [(&'static str, u64); 3] {
+        let all = self.outside();
+        let kernel = self.rates.kernel.min(all);
+        let cache = self.rates.cache.min(all - kernel);
+        [("커널과 드라이버", kernel), ("파일 캐시", cache), ("함께 쓰는 메모리, 가상 머신 등", all - kernel - cache)]
+    }
 }
 
 /// 한 시각의 전체 CPU(%)와 메모리(%).
@@ -327,6 +346,7 @@ impl Now {
                 name: p.name.clone(),
                 cpu: p.cpu,
                 mem: p.mem,
+                io: p.io,
                 gpu,
                 vram,
                 ports: self.ports.get(&p.id.pid).cloned().unwrap_or_default(),
@@ -420,7 +440,7 @@ impl Book {
             let old = self.opened.take().filter(|(o, at, _)| o == open && at.elapsed() < RELEARN);
             let (_, at, usual) = match old {
                 Some(o) => o,
-                None if matches!(open, Open::Item(_)) => (open.clone(), Instant::now(), None),
+                None if !matches!(open, Open::Unit(_)) => (open.clone(), Instant::now(), None),
                 None => (open.clone(), Instant::now(), together(store, open, &ids, t)?),
             };
             self.opened = Some((open.clone(), at, usual));

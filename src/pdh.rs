@@ -4,8 +4,9 @@ use std::collections::HashMap;
 
 use anyhow::{Result, bail};
 use windows_sys::Win32::System::Performance::{
-    PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA, PdhAddEnglishCounterW,
-    PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
+    PDH_FMT_COUNTERVALUE, PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
+    PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
+    PdhGetFormattedCounterValue, PdhOpenQueryW,
 };
 
 /// 100에서 자르지 않는다(pdh.h). `windows-sys`에는 이 상수가 없다.
@@ -22,6 +23,10 @@ pub struct Rates {
     /// 초당 주고받은 바이트.
     pub net: f64,
     pub gpus: Gpus,
+    /// 커널과 드라이버가 물리 메모리에 두고 쓰는 바이트.
+    pub kernel: u64,
+    /// 시스템이 물리 메모리에 두고 쓰는 파일 캐시 바이트.
+    pub cache: u64,
 }
 
 /// 프로세스별 GPU 사용량.
@@ -59,6 +64,8 @@ pub struct Counters {
     gpu_memory: Option<PDH_HCOUNTER>,
     disk: Option<PDH_HCOUNTER>,
     net: Option<PDH_HCOUNTER>,
+    kernel: [Option<PDH_HCOUNTER>; 2],
+    cache: Option<PDH_HCOUNTER>,
     buffer: Vec<u64>,
     ready: bool,
 }
@@ -85,6 +92,8 @@ impl Counters {
             gpu_memory: add(r"\GPU Process Memory(*)\Local Usage"),
             disk: add(r"\PhysicalDisk(*)\% Idle Time"),
             net: add(r"\Network Interface(*)\Bytes Total/sec"),
+            kernel: [add(r"\Memory\Pool Nonpaged Bytes"), add(r"\Memory\Pool Paged Resident Bytes")],
+            cache: add(r"\Memory\System Cache Resident Bytes"),
             buffer: Vec::new(),
             ready: false,
         })
@@ -131,6 +140,8 @@ impl Counters {
             disk_name,
             net: max(&mut net.iter().map(|(_, v)| *v)),
             gpus,
+            kernel: self.kernel.iter().map(|c| value(*c)).sum::<f64>() as u64,
+            cache: value(self.cache) as u64,
         }))
     }
 
@@ -165,6 +176,17 @@ impl Counters {
                 .collect();
         }
         Vec::new()
+    }
+}
+
+/// 인스턴스가 없는 카운터의 값. 읽지 못하면 0이다.
+fn value(counter: Option<PDH_HCOUNTER>) -> f64 {
+    let Some(counter) = counter else { return 0.0 };
+    // SAFETY: 열린 쿼리의 카운터와 결과를 받을 지역 변수를 넘긴다. 성공했을 때만 값을 읽는다.
+    unsafe {
+        let mut out: PDH_FMT_COUNTERVALUE = std::mem::zeroed();
+        let status = PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, std::ptr::null_mut(), &mut out);
+        if status == 0 && out.CStatus <= 1 { out.Anonymous.doubleValue.max(0.0) } else { 0.0 }
     }
 }
 

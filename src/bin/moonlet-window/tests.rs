@@ -14,7 +14,7 @@ use moonlet::store::{Baseline, Event, More, Range, What};
 
 use crate::feed::{Away, Chart, Child, DAY, Data, Frame, Open, Past, Period, Point, Row};
 use crate::panel::{self, Act, By, Tab, View};
-use crate::settings::{Metric, Settings, Shape};
+use crate::settings::{Lens, Metric, Settings, Shape};
 use crate::unit::Unit;
 use crate::widget;
 
@@ -43,6 +43,7 @@ fn row(key: Key, cpu: f64, mem: u64, usual_mem: f64) -> Row {
                 name: "node.exe".into(),
                 cpu,
                 mem,
+                io: 0.0,
                 gpu: 0.0,
                 vram: 0,
                 ports: Vec::new(),
@@ -66,10 +67,15 @@ fn data() -> Data {
     idle.more = More { ports: vec![5173], started: Some(t - 9000), quiet: Some(t - 7200), containers: Vec::new() };
     let mut redis = row(key(Kind::Docker, "blog", "redis"), 0.5, GB / 50, 100.0);
     redis.more = More { ports: vec![6379], started: Some(t - 600), quiet: None, containers: vec!["abc".into()] };
+    let mut session = row(key(Kind::Agent, "shop/cart-0a1b2c", "클로드 세션"), 2.0, GB, 2000.0);
+    let own = Child { name: "claude.exe".into(), mem: GB * 3 / 4, ..session.procs[0].clone() };
+    session.procs[0].mem = GB / 4;
+    session.procs.push(own);
     let rows = vec![
+        row(key(Kind::App, "", "claude"), 1.0, 2 * GB, 4000.0),
         row(key(Kind::App, "", "Browser"), 12.0, 6 * GB, 8000.0),
         row(grown.clone(), 3.0, 4 * GB, 900.0),
-        row(key(Kind::Agent, "shop/cart-0a1b2c", "클로드 세션"), 2.0, GB, 2000.0),
+        session,
         row(key(Kind::System, "", "Windows"), 1.0, GB, 2000.0),
         row(key(Kind::App, moonlet::bank::PLACE, "IPinside"), 0.1, GB / 100, 100.0),
         idle,
@@ -140,6 +146,11 @@ fn big<'a>(data: &'a Data, seen: &'a RefCell<Seen>) -> Harness<'a> {
     sized(data, seen, vec2(980.0, 860.0))
 }
 
+/// 하는 일로 묶어 본다.
+fn work() -> RefCell<Seen> {
+    RefCell::new(Seen { settings: Settings { lens: Lens::Work, ..Default::default() }, ..Default::default() })
+}
+
 fn sized<'a>(data: &'a Data, seen: &'a RefCell<Seen>, size: Vec2) -> Harness<'a> {
     Harness::builder().with_size(size).allow_missing_glyphs().with_context_setup(crate::theme::install).build_ui(
         move |ui| {
@@ -203,18 +214,18 @@ fn tile<'a>(h: &'a Harness<'_>, name: &'a str) -> egui_kittest::Node<'a> {
 
 #[test]
 fn 많이_쓰는_것이_큰_조각이고_누르면_옆에_열린다() {
-    let (data, seen) = (data(), RefCell::new(Seen::default()));
+    let (data, seen) = (data(), work());
     let mut h = big(&data, &seen);
     let area = |h: &Harness<'_>, name| tile(h, name).rect().area();
-    assert!(area(&h, "Browser ") > area(&h, "cart ") * 2.0);
+    assert!(area(&h, "Browser ") > area(&h, "클로드 ") * 2.0);
     // 이름을 모르는 CPU도 숨기지 않는다.
     assert!(area(&h, "금방 꺼진 것들 ") > 1000.0);
-    tile(&h, "cart ").click();
+    tile(&h, "클로드 ").click();
     h.run();
-    assert_eq!(seen.borrow().view.open, Some(Open::Unit(Unit::Place("shop/cart-0a1b2c".into()))));
+    assert_eq!(seen.borrow().view.open, Some(Open::Unit(Unit::Claude)));
     // 단위 안의 묶음을 열었다가 돌아온다.
-    press(&mut h, "shop/cart-0a1b2c api 열기");
-    assert_eq!(seen.borrow().view.open, Some(Open::Item(key(Kind::Dev, "shop/cart-0a1b2c", "api"))));
+    press(&mut h, "shop/cart-0a1b2c 클로드 세션 열기");
+    assert_eq!(seen.borrow().view.open, Some(Open::Item(key(Kind::Agent, "shop/cart-0a1b2c", "클로드 세션"))));
     press(&mut h, "뒤로");
     assert!(matches!(seen.borrow().view.open, Some(Open::Unit(_))));
     escape(&mut h);
@@ -222,6 +233,66 @@ fn 많이_쓰는_것이_큰_조각이고_누르면_옆에_열린다() {
     press(&mut h, "메모리");
     assert_eq!(seen.borrow().view.by, By::Mem);
     assert!(h.query_by_label("Browser 6.0GB").is_some());
+}
+
+#[test]
+fn 클로드에는_앱과_모든_세션이_들고_프로그램_밖의_메모리는_따로_보인다() {
+    let (data, seen) = (data(), RefCell::new(Seen::default()));
+    let mut h = big(&data, &seen);
+    press(&mut h, "메모리");
+    // 앱 2GB와 세션의 claude.exe 0.75GB. 세션이 켠 node.exe는 Node.js에 든다.
+    h.get_by_label("클로드 2.8GB");
+    h.get_by_label("Node.js 5.2GB");
+    h.get_by_label("Windows 1.0GB");
+    assert!(h.query_by_label_contains("프로그램 밖에서 쓰는 메모리").is_some());
+    press(&mut h, "개발 작업별");
+    assert_eq!(seen.borrow().settings.lens, Lens::Work);
+    h.get_by_label("클로드 3.0GB");
+}
+
+#[test]
+fn 자리가_되면_옆_칸이_아무것도_가리지_않는다() {
+    let (data, seen) = (data(), RefCell::new(Seen::default()));
+    let mut h = big(&data, &seen);
+    tile(&h, "Windows ").click();
+    h.run();
+    let side = 980.0 - 340.0;
+    for name in ["Browser ", "Node.js ", "클로드 "] {
+        assert!(tile(&h, name).rect().right() < side, "{name}");
+    }
+    // 묶는 방법도 가려지지 않는다.
+    press(&mut h, "개발 작업별");
+    assert_eq!(seen.borrow().view.open, None);
+}
+
+#[test]
+fn 표에서_클로드를_펼치면_앱과_세션이_나온다() {
+    let (data, seen) = (data(), work());
+    let mut h = big(&data, &seen);
+    press(&mut h, "전체");
+    let session = "shop/cart-0a1b2c 클로드 세션";
+    assert!(h.query_by_label(session).is_none());
+    press(&mut h, "클로드 펼치기");
+    assert!(seen.borrow().view.open.is_none());
+    assert!(h.get_by_label(session).rect().top() > h.get_by_label("클로드").rect().top());
+    press(&mut h, "클로드 접기");
+    assert!(h.query_by_label(session).is_none());
+}
+
+#[test]
+fn 여러_곳의_것이_섞인_묶음은_한꺼번에_끄지_못한다() {
+    for lens in [Lens::Program, Lens::Work] {
+        let (data, seen) = (data(), work());
+        seen.borrow_mut().settings.lens = lens;
+        let mut h = big(&data, &seen);
+        let name = if lens == Lens::Program { "Node.js " } else { "개발 서버 " };
+        seen.borrow_mut().view.by = By::Mem;
+        h.run();
+        h.get_all_by_label_contains(name).next().unwrap().click();
+        h.run();
+        assert!(seen.borrow().view.open.is_some(), "{name}");
+        assert!(h.query_by_label("끄기").is_none(), "{name}");
+    }
 }
 
 #[test]
@@ -248,10 +319,11 @@ fn 한_번_더_확인한_뒤에만_끄고_클로드_세션은_남긴다() {
 
 #[test]
 fn 클로드와_시스템과_은행_프로그램에는_끄기_단추가_없다() {
-    let (data, seen) = (data(), RefCell::new(Seen::default()));
+    let (data, seen) = (data(), work());
     let mut h = big(&data, &seen);
     press(&mut h, "전체");
-    for name in ["shop/cart-0a1b2c 클로드 세션", "Windows", "은행 보안 프로그램 IPinside"] {
+    press(&mut h, "클로드 펼치기");
+    for name in ["클로드", "shop/cart-0a1b2c 클로드 세션", "Windows", "은행 보안 프로그램 IPinside"] {
         press(&mut h, name);
         assert!(seen.borrow().view.open.is_some(), "{name}");
         assert!(h.query_by_label("끄기").is_none(), "{name}");
@@ -263,7 +335,7 @@ fn 클로드와_시스템과_은행_프로그램에는_끄기_단추가_없다()
 
 #[test]
 fn 거르고_정렬한다() {
-    let (data, seen) = (data(), RefCell::new(Seen::default()));
+    let (data, seen) = (data(), work());
     let mut h = big(&data, &seen);
     press(&mut h, "전체");
     let above = |h: &Harness<'_>, a, b| h.get_by_label(a).rect().top() < h.get_by_label(b).rect().top();
@@ -400,7 +472,7 @@ fn 작은_창에서도_모든_탭이_그려진다() {
 
 #[test]
 fn 줄을_열어_둔_동안에는_순서가_바뀌지_않는다() {
-    let (before, mut after, seen) = (data(), data(), RefCell::new(Seen::default()));
+    let (before, mut after, seen) = (data(), data(), work());
     let (at, t, frame) = after.now.take().unwrap();
     let mut frame = Frame::clone(&frame);
     frame.rows.iter_mut().find(|r| r.usage.key.name == "web Vite").unwrap().usage.cpu = 90.0;

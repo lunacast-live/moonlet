@@ -18,6 +18,21 @@ impl Shape {
     pub const ALL: [(Shape, &'static str); 3] = [(Shape::Normal, "일반"), (Shape::Wide, "가로"), (Shape::Tall, "세로")];
 }
 
+/// 「지금」과 「전체」에서 프로세스를 묶는 방법.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Lens {
+    /// 작업 관리자처럼 실행 파일로 묶는다.
+    #[default]
+    Program,
+    /// 클로드, 개발 서버, 검사처럼 하는 일로 묶는다.
+    Work,
+}
+
+impl Lens {
+    pub const ALL: [(Lens, &'static str); 2] = [(Lens::Program, "프로그램별"), (Lens::Work, "개발 작업별")];
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Metric {
@@ -50,6 +65,7 @@ impl Metric {
 #[serde(default)]
 pub struct Settings {
     pub shape: Shape,
+    pub lens: Lens,
     pub show: Vec<Metric>,
     /// 접힌 창 배경의 불투명도(%).
     pub opacity: u8,
@@ -69,6 +85,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             shape: Shape::Normal,
+            lens: Lens::Program,
             show: Metric::ALL.to_vec(),
             opacity: 82,
             topmost: true,

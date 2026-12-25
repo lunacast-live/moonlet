@@ -11,6 +11,8 @@ mod now;
 mod past;
 mod side;
 
+use std::collections::HashSet;
+
 use eframe::egui::{
     self, Align, CursorIcon, Key as Press, Layout, Modifiers, Rect, ScrollArea, Sense, Ui, UiBuilder, ViewportCommand,
     WidgetInfo, pos2, vec2,
@@ -21,11 +23,13 @@ use moonlet::store::mb;
 
 use crate::feed::{DAY, Data, Open, Period, Want};
 use crate::icon::{Icon, icon};
-use crate::settings::{Metric, Settings, Shape};
+use crate::settings::{Lens, Metric, Settings, Shape};
 use crate::theme::*;
 use crate::unit::Unit;
 
 const SIDE: f32 = 22.0;
+/// 탭이 있는 윗막대의 높이.
+const BAR: f32 = 48.0;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Tab {
@@ -101,6 +105,8 @@ pub struct View {
     pub sort: By,
     pub search: String,
     order: all::Order,
+    /// 「전체」에서 펼쳐 둔 단위.
+    unfolded: HashSet<Unit>,
     map: now::Map,
     options: bool,
     /// 종료한 뒤의 결과나 단축키 안내.
@@ -123,6 +129,7 @@ impl Default for View {
             sort: By::Cpu,
             search: String::new(),
             order: all::Order::default(),
+            unfolded: HashSet::new(),
             map: now::Map::default(),
             options: false,
             notice: None,
@@ -189,7 +196,7 @@ pub fn ui(ui: &mut Ui, data: &Data, s: &mut Settings, v: &mut View) -> Option<Ac
     let margin = egui::Margin { left: SIDE as i8, right: SIDE as i8, top: 14, bottom: 0 };
     egui::Frame::new().inner_margin(margin).show(ui, |ui| {
         if v.options {
-            options(ui, s);
+            options(ui, s, v);
         }
         if let Some(n) = &v.notice {
             notice(ui, n);
@@ -201,13 +208,19 @@ pub fn ui(ui: &mut Ui, data: &Data, s: &mut Settings, v: &mut View) -> Option<Ac
         }
     });
     let top = ui.min_rect().bottom().max(rect.top() + 62.0);
-    let body = Rect::from_min_max(pos2(rect.left() + SIDE, top), rect.max - vec2(SIDE, 18.0));
+    let mut body = Rect::from_min_max(pos2(rect.left() + SIDE, top), rect.max - vec2(SIDE, 18.0));
+    // 자리가 되면 옆 칸만큼 좁혀 가려지는 것이 없게 하고, 좁은 창에서는 그 위에 덮는다.
+    let aside = rect.with_min_x(rect.right() - side::WIDTH).with_min_y(top);
+    let over = body.width() - side::WIDTH < v.tab.least().x;
+    if !over && side::shown(data, v) {
+        body.max.x = aside.left() - GAP;
+    }
     let need = body.size().max(v.tab.least());
     let mut show = |ui: &mut Ui, body: Rect| match v.tab {
-        Tab::Now => now::ui(ui, body, data, v),
+        Tab::Now => now::ui(ui, body, data, s.lens, v),
         Tab::Past => past::ui(ui, body, data, v),
         Tab::Dev => dev::ui(ui, body, data, v, &mut act),
-        Tab::All => all::ui(ui, body, data, v),
+        Tab::All => all::ui(ui, body, data, s.lens, v),
     };
     if need == body.size() {
         show(&mut ui.new_child(UiBuilder::new().max_rect(body)), body);
@@ -218,13 +231,13 @@ pub fn ui(ui: &mut Ui, data: &Data, s: &mut Settings, v: &mut View) -> Option<Ac
             show(ui, rect);
         });
     }
-    side::ui(ui, rect, data, v, &mut act);
+    side::ui(ui, aside, over, data, v, &mut act);
     edges(ui, rect);
     act
 }
 
 fn bar(ui: &mut Ui, data: &Data, s: &mut Settings, v: &mut View, act: &mut Option<Act>) {
-    let rect = strip(ui, 48.0);
+    let rect = strip(ui, BAR);
     // 끌기만 받으면 단추를 누르는 순간 창 옮기기가 시작돼 단추가 눌리지 않는다.
     let drag = ui.interact(rect, ui.scope_id().with("bar"), Sense::click_and_drag());
     if drag.drag_started() {
@@ -253,6 +266,10 @@ fn bar(ui: &mut Ui, data: &Data, s: &mut Settings, v: &mut View, act: &mut Optio
         }
         x += w + 2.0;
     }
+    let at = lens_at(ui, rect);
+    if matches!(v.tab, Tab::Now | Tab::All) && at.x > x {
+        lens(ui, at, s, v);
+    }
     let mut spot = Rect::from_min_size(pos2(rect.right() - 48.0, y - 18.0), vec2(36.0, 36.0));
     for (which, name) in [(Icon::Fold, "작게 접기"), (Icon::Settings, "설정")] {
         let r = press(ui, spot, name).on_hover_text(name);
@@ -271,12 +288,25 @@ fn bar(ui: &mut Ui, data: &Data, s: &mut Settings, v: &mut View, act: &mut Optio
     }
 }
 
+/// 윗막대에서 묶는 방법을 고르는 단추의 자리.
+fn lens_at(ui: &Ui, bar: Rect) -> egui::Pos2 {
+    pos2(bar.right() - 96.0 - choose_width(ui, &Lens::ALL), bar.center().y - 17.0)
+}
+
+fn lens(ui: &mut Ui, at: egui::Pos2, s: &mut Settings, v: &mut View) {
+    let old = s.lens;
+    choose(ui, at, 34.0, &Lens::ALL, &mut s.lens);
+    if s.lens != old {
+        // 다르게 묶으면 열어 둔 것이 목록에 없을 수 있다.
+        v.open(None);
+    }
+}
+
 /// CPU 사용률. 1%가 안 되는 것도 0으로 뭉개지 않는다.
 fn pct(v: f64) -> String {
     if (0.05..0.95).contains(&v) { format!("{v:.1}%") } else { format!("{v:.0}%") }
 }
 
-/// 묶음 하나를 연다. 단위에서 들어왔으면 돌아갈 곳을 기억한다.
 fn item(key: &Key) -> Option<Open> {
     Some(Open::Item(key.clone()))
 }
@@ -304,13 +334,23 @@ fn notice(ui: &mut Ui, s: &str) {
     ui.add_space(GAP);
 }
 
-fn options(ui: &mut Ui, s: &mut Settings) {
+fn options(ui: &mut Ui, s: &mut Settings, v: &mut View) {
     egui::Frame::new().fill(SOFT).corner_radius(14).inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
         let line = |ui: &mut Ui, label: &str, add: &mut dyn FnMut(&mut Ui)| {
             let rect = strip(ui, 38.0);
             text(ui.painter(), rect.left_center(), Side::Left, label, font(14.0, Regular), DIM);
             left(ui, rect.with_min_x(rect.left() + 110.0), |ui| add(ui));
         };
+        // 창이 좁아 윗막대에 들어가지 않을 때도 고를 수 있게 한다.
+        line(ui, "묶는 방법", &mut |ui| {
+            for (which, name) in Lens::ALL {
+                if chip(ui, name, s.lens == which).clicked() && s.lens != which {
+                    s.lens = which;
+                    v.open(None);
+                }
+                ui.add_space(4.0);
+            }
+        });
         line(ui, "접힌 모양", &mut |ui| {
             for (shape, name) in Shape::ALL {
                 if chip(ui, name, s.shape == shape).clicked() {

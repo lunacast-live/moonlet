@@ -1,17 +1,21 @@
 //! 「전체」 탭. 모든 묶음을 찾고 정렬하는 표.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
-use eframe::egui::{self, Color32, CursorIcon, Rect, Role, ScrollArea, Sense, Ui, UiBuilder, WidgetInfo, pos2, vec2};
+use eframe::egui::{
+    self, Color32, CursorIcon, Rect, Role, ScrollArea, Sense, Stroke, Ui, UiBuilder, WidgetInfo, pos2, vec2,
+};
 use moonlet::ask;
 use moonlet::bank;
-use moonlet::group::{Key, Kind};
+use moonlet::group::{Key, Kind, Usage};
+use moonlet::store::mb;
 
-use super::{By, View, item, left, pct, say};
-use crate::feed::{Data, Row};
+use super::{By, View, left, pct, say};
+use crate::feed::{Data, Frame, Open, Row};
 use crate::icon::{Icon, icon};
+use crate::settings::Lens;
 use crate::theme::*;
-use crate::unit::{self, Unit};
+use crate::unit::{self, Group, Piece, Unit, groups};
 
 const LINE_HEIGHT: f32 = 36.0;
 
@@ -45,8 +49,102 @@ fn kind(key: &Key) -> Kinds {
 #[derive(Clone, Default)]
 pub struct Order {
     /// 이 가운데 하나라도 바뀌면 다시 정렬한다.
-    by: Option<(Kinds, By, String)>,
-    rows: Vec<Key>,
+    by: Option<(Kinds, By, String, Lens)>,
+    rows: Vec<Open>,
+}
+
+/// 표의 한 줄.
+struct Line {
+    open: Open,
+    /// 시험과 화면을 읽어 주는 프로그램이 쓰는 이름.
+    title: String,
+    name: String,
+    extra: String,
+    icon: Icon,
+    usage: Usage,
+    /// 접고 펼치는 줄이면 그 단위와 펼쳤는가.
+    fold: Option<(Unit, bool)>,
+    /// 펼친 단위 안의 줄인가.
+    inside: bool,
+}
+
+impl Line {
+    fn item(r: &Row) -> Self {
+        let key = &r.usage.key;
+        Self {
+            open: Open::Item(key.clone()),
+            title: key.title(),
+            name: unit::label(key).to_owned(),
+            extra: if matches!(key.kind, Kind::Dev | Kind::Agent) {
+                unit::short(&key.place).into()
+            } else {
+                String::new()
+            },
+            icon: unit::icon(key),
+            usage: r.usage.clone(),
+            fold: None,
+            inside: false,
+        }
+    }
+
+    fn piece(p: &Piece<'_>, unit: &Unit) -> Self {
+        let (name, at) = p.label();
+        Self {
+            open: p.open(unit),
+            name: name.to_owned(),
+            extra: at.to_owned(),
+            usage: p.sum.clone(),
+            inside: true,
+            ..Self::item(p.row)
+        }
+    }
+
+    fn unit(g: &Group<'_>, on: bool) -> Self {
+        let name = g.unit.name();
+        Self {
+            open: Open::Unit(g.unit.clone()),
+            title: name.clone(),
+            name,
+            extra: if g.sum.procs > 0 { format!("{}개", g.sum.procs) } else { String::new() },
+            icon: g.unit.icon(),
+            usage: g.sum.clone(),
+            fold: (!g.pieces.is_empty()).then(|| (g.unit.clone(), on)),
+            inside: false,
+        }
+    }
+}
+
+/// 단위마다의 줄과, 펼친 단위라면 그 안의 줄. 찾는 중에는 묶지 않고 맞는 것만 늘어놓는다.
+fn lines(frame: &Frame, lens: Lens, kinds: Kinds, search: &str, unfolded: &HashSet<Unit>) -> Vec<Vec<Line>> {
+    let fits = |r: &Row| kinds == Kinds::All || kind(&r.usage.key) == kinds;
+    if !search.trim().is_empty() {
+        return frame.rows.iter().filter(|r| fits(r) && matches(r, search)).map(|r| vec![Line::item(r)]).collect();
+    }
+    let mut out = Vec::new();
+    for mut g in groups(frame, lens) {
+        if g.unit == Unit::Outside {
+            if matches!(kinds, Kinds::All | Kinds::System) {
+                out.push(vec![Line::unit(&g, false)]);
+            }
+            continue;
+        }
+        g.pieces.retain(|p| fits(p.row));
+        g.sum = Group::total(&g.pieces);
+        match g.pieces.as_slice() {
+            [] => {}
+            // 하나뿐이면 펼칠 것이 없다.
+            [p] if p.whole => out.push(vec![Line::item(p.row)]),
+            all => {
+                let on = unfolded.contains(&g.unit);
+                let mut lines = vec![Line::unit(&g, on)];
+                if on {
+                    lines.extend(all.iter().map(|p| Line::piece(p, &g.unit)));
+                }
+                out.push(lines);
+            }
+        }
+    }
+    out
 }
 
 /// 이름, PID, 포트 가운데 하나라도 맞는가.
@@ -68,16 +166,17 @@ const COLUMNS: [(By, &str, f32); 4] =
 fn columns(rect: Rect) -> (Rect, [Rect; 4]) {
     let mut x = rect.right() - 14.0;
     let mut out = [Rect::NOTHING; 4];
-    // 좁으면 CPU와 메모리만 남긴다.
-    let shown = if rect.width() < 660.0 { 2 } else { COLUMNS.len() };
+    // 좁으면 CPU와 메모리만 남기고, 이름이 덜 잘리게 막대도 줄인다.
+    let (shown, part) = if rect.width() < 660.0 { (2, 0.62) } else { (COLUMNS.len(), 1.0) };
     for (i, (_, _, w)) in COLUMNS.iter().enumerate().take(shown).rev() {
+        let w = w * part;
         out[i] = Rect::from_min_max(pos2(x - w, rect.top()), pos2(x, rect.bottom()));
         x -= w + 12.0;
     }
     (Rect::from_min_max(pos2(rect.left() + 14.0, rect.top()), pos2(x, rect.bottom())), out)
 }
 
-pub fn ui(ui: &mut Ui, rect: Rect, data: &Data, v: &mut View) {
+pub fn ui(ui: &mut Ui, rect: Rect, data: &Data, lens: Lens, v: &mut View) {
     let width = choose_width(ui, &KINDS);
     choose(ui, pos2(rect.right() - width, rect.top()), 42.0, &KINDS, &mut v.kind);
     search(ui, Rect::from_min_max(rect.min, pos2(rect.right() - width - GAP, rect.top() + 42.0)), &mut v.search);
@@ -96,12 +195,7 @@ pub fn ui(ui: &mut Ui, rect: Rect, data: &Data, v: &mut View) {
     let Some((_, _, frame)) = &data.now else {
         return say(ui.painter(), body, "값을 읽는 중입니다.");
     };
-    let mut rows: Vec<&Row> = frame
-        .rows
-        .iter()
-        .filter(|r| v.kind == Kinds::All || kind(&r.usage.key) == v.kind)
-        .filter(|r| matches(r, &v.search))
-        .collect();
+    let mut rows = lines(frame, lens, v.kind, &v.search, &v.unfolded);
     if rows.is_empty() {
         let s = match v.kind {
             _ if !v.search.trim().is_empty() => "찾는 것이 없습니다. 이름, 포트, PID로 찾을 수 있습니다.",
@@ -110,17 +204,22 @@ pub fn ui(ui: &mut Ui, rect: Rect, data: &Data, v: &mut View) {
         };
         return say(ui.painter(), body, s);
     }
-    let order = |r: &Row| (v.sort.of(&r.usage), r.usage.mem as f64);
-    rows.sort_by(|a, b| order(b).partial_cmp(&order(a)).unwrap_or(std::cmp::Ordering::Equal));
-    let by = Some((v.kind, v.sort, v.search.clone()));
+    let order = |l: &Line| (v.sort.of(&l.usage), mb(l.usage.mem));
+    let sorted = |a: &Line, b: &Line| order(b).partial_cmp(&order(a)).unwrap_or(std::cmp::Ordering::Equal);
+    rows.sort_by(|a, b| sorted(&a[0], &b[0]));
+    rows.iter_mut().for_each(|all| all[1..].sort_by(sorted));
+    let by = Some((v.kind, v.sort, v.search.clone(), lens));
     let aiming = ui.rect_contains_pointer(body) && ui.input(|i| i.pointer.time_since_last_movement() < 5.0);
     if v.order.by == by && (v.open.is_some() || aiming) {
-        let places: HashMap<&Key, usize> = v.order.rows.iter().zip(0..).collect();
-        rows.sort_by_key(|r| places.get(&r.usage.key).copied().unwrap_or(usize::MAX));
+        let places: HashMap<&Open, usize> = v.order.rows.iter().zip(0..).collect();
+        let place = |l: &Line| places.get(&l.open).copied().unwrap_or(usize::MAX);
+        rows.sort_by_key(|all| place(&all[0]));
+        rows.iter_mut().for_each(|all| all[1..].sort_by_key(place));
     }
-    v.order = Order { by, rows: rows.iter().map(|r| r.usage.key.clone()).collect() };
-    let most = |by: By, least: f64| rows.iter().map(|r| by.of(&r.usage)).fold(least, f64::max);
+    let most = |by: By, least: f64| rows.iter().map(|all| by.of(&all[0].usage)).fold(least, f64::max);
     let most = (most(By::Cpu, 10.0), most(By::Mem, 500.0));
+    let rows: Vec<Line> = rows.into_iter().flatten().collect();
+    v.order = Order { by, rows: rows.iter().map(|l| l.open.clone()).collect() };
     let mut inner = ui.new_child(UiBuilder::new().max_rect(body));
     ScrollArea::vertical().id_salt("table").auto_shrink(false).show_rows(
         &mut inner,
@@ -148,24 +247,41 @@ fn search(ui: &mut Ui, rect: Rect, s: &mut String) {
     });
 }
 
-fn line(ui: &mut Ui, r: &Row, most: (f64, f64), v: &mut View) {
-    let u = &r.usage;
-    let on = matches!(&v.open, Some(o) if o.has(&u.key));
+fn line(ui: &mut Ui, l: &Line, most: (f64, f64), v: &mut View) {
+    let u = &l.usage;
+    let on = v.open.as_ref() == Some(&l.open);
     let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), LINE_HEIGHT), Sense::click());
-    resp.widget_info(|| WidgetInfo::selected(Role::Button, true, on, u.key.title()));
+    resp.widget_info(|| WidgetInfo::selected(Role::Button, true, on, &l.title));
+    let y = rect.center().y;
+    let (name, cells) = columns(rect);
+    // 줄을 누르면 옆 칸이 열리고, 앞의 화살표를 누르면 안의 것이 펼쳐진다.
+    let fold = l.fold.as_ref().map(|(unit, open)| {
+        let spot = Rect::from_center_size(pos2(name.left() + 8.0, y), vec2(36.0, LINE_HEIGHT));
+        let r = press(ui, spot, &format!("{} {}", l.title, if *open { "접기" } else { "펼치기" }));
+        (unit, *open, r)
+    });
     let p = ui.painter();
     if on || resp.hovered() || resp.has_focus() {
         p.rect_filled(rect, 8.0, SOFT);
     }
-    let y = rect.center().y;
-    let (name, cells) = columns(rect);
-    icon(p, pos2(name.left() + 10.0, y), 18.0, unit::icon(&u.key), DIM);
-    let at = name.left() + 38.0;
-    let label = unit::label(&u.key);
-    let w = fit(p, pos2(at, y), Side::Left, label, font(15.0, Medium), INK, name.right() - at);
-    if let Unit::Place(place) = Unit::of(&u.key) {
+    if let Some((unit, open, r)) = fold {
+        let color = if r.hovered() || r.has_focus() { INK } else { DIM };
+        let which = if open { Icon::Unfolded } else { Icon::Shut };
+        icon(p, pos2(name.left() + 8.0, y), 16.0, which, color);
+        if r.clicked() && !v.unfolded.remove(unit) {
+            v.unfolded.insert(unit.clone());
+        }
+    }
+    let start = name.left() + if l.inside { 48.0 } else { 24.0 };
+    if l.inside {
+        p.vline(name.left() + 33.0, rect.y_range(), Stroke::new(1.0, BAND));
+    }
+    icon(p, pos2(start + 10.0, y), 18.0, l.icon, DIM);
+    let at = start + 32.0;
+    let w = fit(p, pos2(at, y), Side::Left, &l.name, font(15.0, Medium), INK, name.right() - at);
+    if !l.extra.is_empty() {
         let x = at + w + 8.0;
-        fit(p, pos2(x, y), Side::Left, unit::short(&place), font(14.0, Regular), DIM, (name.right() - x).max(0.0));
+        fit(p, pos2(x, y), Side::Left, &l.extra, font(14.0, Regular), DIM, (name.right() - x).max(0.0));
     }
     let faint = Color32::from_rgb(114, 120, 127);
     let value = |rect: Rect, s: Option<String>, part: Option<(f64, Color32)>| {
@@ -191,6 +307,6 @@ fn line(ui: &mut Ui, r: &Row, most: (f64, f64), v: &mut View) {
     value(gpu, (u.gpu >= 0.5).then(|| pct(u.gpu)), None);
     value(io, (u.io >= 100_000.0).then(|| format!("{}/s", ask::size(u.io))), None);
     if resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
-        v.open(if on { None } else { item(&u.key) });
+        v.open(if on { None } else { Some(l.open.clone()) });
     }
 }

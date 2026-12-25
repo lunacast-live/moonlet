@@ -90,7 +90,10 @@ fn node(args: &[String]) -> Role {
         Some("next") => "Next".into(),
         Some("vitest" | "jest" | "tinypool") => "테스트".into(),
         Some("eslint" | "oxlint" | "@biomejs/biome") => "린트".into(),
-        Some("storybook" | "@storybook/cli") => "Storybook".into(),
+        Some("storybook" | "@storybook/cli") => match word(next()) {
+            Some("build") => "Storybook 빌드".into(),
+            _ => "Storybook".into(),
+        },
         Some("playwright" | "@playwright/test" | "playwright-core") => "Playwright".into(),
         Some("tsup" | "tsdown" | "rolldown" | "rollup" | "webpack") => "번들".into(),
         Some("turbo") => "Turbo".into(),
@@ -139,6 +142,11 @@ fn python(args: &[String]) -> Role {
 /// `.../node_modules/vite/bin/vite.js`에서 `vite`를 꺼낸다.
 fn package_of(script: &str) -> Option<&str> {
     let (_, tail) = script.rsplit_once("node_modules/")?;
+    // Windows의 실행 스크립트는 `node_modules/.bin/../vite/bin/vite.js`처럼 `.bin`을 거친다.
+    let tail = match tail.strip_prefix(".bin/").and_then(|t| t.trim_start_matches('/').strip_prefix("../")) {
+        Some(real) => real,
+        None => tail,
+    };
     let mut ends = tail.match_indices('/').map(|(i, _)| i);
     let end = if tail.starts_with('@') { ends.nth(1) } else { ends.next() };
     let name = &tail[..end.unwrap_or(tail.len())];
@@ -241,6 +249,9 @@ mod tests {
         for (line, want) in [
             (r"node.exe X:\a\node_modules\.pnpm\vite@8\node_modules\vite\bin\vite.js --port 5173", "Vite"),
             ("node.exe a/node_modules/vite/bin/vite.js build", "Vite 빌드"),
+            (r"node.exe X:\a\node_modules\.bin\\..\@react-router\dev\bin.cjs dev", "Vite"),
+            (r"node.exe X:\a\node_modules\.bin\\..\typescript\bin\tsc -b", "타입 검사"),
+            (r"node.exe X:\a\node_modules\.bin\\..\storybook\dist\bin\dispatcher.js build", "Storybook 빌드"),
             ("node.exe --max-old-space-size=8192 a/node_modules/typescript/lib/tsserver.js", "타입 서버"),
             ("node.exe a/node_modules/typescript/bin/tsc --noEmit", "타입 검사"),
             ("node.exe --import tsx a/node_modules/vitest/dist/workers/forks.js", "테스트"),

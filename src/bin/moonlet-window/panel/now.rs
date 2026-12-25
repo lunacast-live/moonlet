@@ -4,14 +4,14 @@ use std::collections::HashMap;
 
 use eframe::egui::{Color32, CornerRadius, Painter, Rect, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2};
 use moonlet::ask;
-use moonlet::store::{Event, mb};
+use moonlet::store::{Event, What, mb};
 
 use super::{By, Tab, View, pct, say};
 use crate::feed::{Data, Frame, Open, mem_pct};
 use crate::icon::{Icon, icon};
-use crate::settings::Metric;
+use crate::settings::{Lens, Metric};
 use crate::theme::*;
-use crate::unit::{Unit, groups};
+use crate::unit::{Group, Unit, groups};
 use crate::widget;
 
 /// 이보다 많으면 「나머지」로 합친다.
@@ -50,27 +50,24 @@ impl Tile {
 /// 지도에 놓인 조각. 값이 2초마다 출렁여도 자리가 덜 바뀌게 앞의 값과 섞고 순서를 되도록 지킨다.
 #[derive(Default)]
 pub struct Map {
-    seen: Option<(By, i64)>,
+    seen: Option<(By, Lens, i64)>,
     values: HashMap<Tile, f64>,
     tiles: Vec<(Tile, f64)>,
 }
 
 impl Map {
     /// `hold`이면 값만 바꾸고 조각은 옮기지 않는다. 누르려던 것이 달아나지 않게 한다.
-    fn update(&mut self, frame: &Frame, by: By, t: i64, hold: bool) {
-        if self.seen == Some((by, t)) {
+    fn update(&mut self, groups: &[Group<'_>], cpu: f64, seen: (By, Lens, i64), hold: bool) {
+        if self.seen == Some(seen) {
             return;
         }
-        let fresh = self.seen.is_none_or(|(b, last)| b != by || t - last > 10);
-        self.seen = Some((by, t));
-        let mut raw: HashMap<Tile, f64> =
-            groups(&frame.rows).into_iter().map(|g| (Tile::Unit(g.unit), by.of(&g.sum))).collect();
-        let known: f64 = raw.values().sum();
-        if by == By::Mem {
-            // 커널과 드라이버가 쓰는 것은 프로세스에 잡히지 않는다.
-            *raw.entry(Tile::Unit(Unit::Windows)).or_default() += (mb(frame.totals.mem_used) - known).max(0.0);
-        } else {
-            raw.insert(Tile::Gone, (frame.totals.cpu - known).max(0.0));
+        let (by, lens, t) = seen;
+        let fresh = self.seen.is_none_or(|(b, l, last)| b != by || l != lens || t - last > 10);
+        self.seen = Some(seen);
+        let mut raw: HashMap<Tile, f64> = groups.iter().map(|g| (Tile::Unit(g.unit.clone()), by.of(&g.sum))).collect();
+        if by == By::Cpu {
+            let known: f64 = raw.values().sum();
+            raw.insert(Tile::Gone, (cpu - known).max(0.0));
         }
         if fresh {
             self.values = raw;
@@ -115,7 +112,7 @@ impl Map {
     }
 }
 
-pub fn ui(ui: &mut Ui, rect: Rect, data: &Data, v: &mut View) {
+pub fn ui(ui: &mut Ui, rect: Rect, data: &Data, lens: Lens, v: &mut View) {
     let Some((_, t, frame)) = &data.now else {
         return say(ui.painter(), rect, "값을 읽는 중입니다.");
     };
@@ -139,7 +136,7 @@ pub fn ui(ui: &mut Ui, rect: Rect, data: &Data, v: &mut View) {
         }
     }
     let stage = Rect::from_min_max(top.left_bottom() + vec2(0.0, GAP), small.right_top() - vec2(0.0, GAP));
-    map(ui, stage, data, frame, *t, v);
+    map(ui, stage, data, frame, (v.by, lens, *t), v);
 }
 
 fn big(ui: &mut Ui, rect: Rect, frame: &Frame, by: By, v: &mut View) {
@@ -222,25 +219,51 @@ fn drive(ui: &mut Ui, rect: Rect, d: &moonlet::drive::Drive) {
     r.on_hover_text(format!("{} 가운데 {}를 썼습니다.", ask::room(d.total), ask::room(d.total - d.free)));
 }
 
-fn map(ui: &mut Ui, stage: Rect, data: &Data, frame: &Frame, t: i64, v: &mut View) {
+/// 조각에서 평소와 다른 일.
+struct Odd<'a> {
+    event: &'a Event,
+    /// 조각의 크기가 그 일 때문이라고 할 만큼 큰가. 아니면 조각을 칠하지 않고 점만 찍는다.
+    most: bool,
+}
+
+/// 지도가 메모리를 보이면 메모리의 일만, CPU를 보이면 CPU의 일만 고른다.
+fn odd<'a>(events: &'a [Event], g: &Group<'_>, by: By) -> Option<Odd<'a>> {
+    let fits = |e: &&Event| match by {
+        By::Mem => matches!(e.what, What::Memory | What::Growing),
+        _ => matches!(e.what, What::Cpu | What::Relaunched),
+    };
+    let found = events.iter().filter(fits).filter_map(|e| {
+        let p = g.pieces.iter().find(|p| Some(&p.row.usage.key) == e.item.as_ref())?;
+        let value = by.of(&p.sum);
+        // 묶음을 여러 프로그램으로 나눴으면 그 일은 가장 많이 쓴 쪽의 것이다.
+        (value * 2.0 >= by.of(&p.row.usage)).then_some((e, value))
+    });
+    let (event, value) = found.max_by(|a, b| a.1.total_cmp(&b.1))?;
+    Some(Odd { event, most: value * 3.0 >= by.of(&g.sum) })
+}
+
+fn map(ui: &mut Ui, stage: Rect, data: &Data, frame: &Frame, seen: (By, Lens, i64), v: &mut View) {
     let aiming = ui.rect_contains_pointer(stage) && ui.input(|i| i.pointer.time_since_last_movement() < 1.5);
-    v.map.update(frame, v.by, t, aiming);
+    let all = groups(frame, seen.1);
+    v.map.update(&all, frame.totals.cpu, seen, aiming);
     ui.painter().rect_filled(stage, 10.0, DEEP);
-    let hot: HashMap<Unit, &Event> = data.past.events.iter().rev().map(|e| (Unit::of_event(e), e)).collect();
+    let hot: HashMap<&Unit, Odd<'_>> =
+        all.iter().filter_map(|g| Some((&g.unit, odd(&data.past.events, g, v.by)?))).collect();
     let mut clicked = None;
     for (rect, i) in squarify(&v.map.tiles, stage) {
         let (tile, area) = &v.map.tiles[i];
         let value = v.map.value(tile, *area);
-        let event = match tile {
-            Tile::Unit(u) => hot.get(u).copied(),
+        let found = match tile {
+            Tile::Unit(u) => hot.get(u),
             _ => None,
         };
+        let event = found.filter(|o| o.most).map(|o| o.event);
         let rect = rect.shrink(2.0);
         let shown = if v.by == By::Mem { ask::gb(value) } else { pct(value) };
         let r = press(ui, rect, &format!("{} {shown}", tile.name()));
         let (mut back, ink) = match (event, tile) {
             (Some(_), _) => (HOT, DARK),
-            (None, Tile::Unit(_)) => tone(v.by, value),
+            (None, Tile::Unit(u)) if *u != Unit::Outside => tone(v.by, value),
             _ => (LINE, INK),
         };
         if r.hovered() || r.has_focus() {
@@ -249,10 +272,14 @@ fn map(ui: &mut Ui, stage: Rect, data: &Data, frame: &Frame, t: i64, v: &mut Vie
         let p = ui.painter().with_clip_rect(rect);
         p.rect_filled(rect, CornerRadius::same(7), back);
         draw(&p, rect, tile, &shown, event, ink);
+        if event.is_none() && found.is_some() && rect.width() > 40.0 {
+            let at = rect.right_top() + vec2(-12.0, 12.0);
+            p.circle(at, 5.0, HOT, Stroke::new(1.5, DARK));
+        }
         if r.clicked() {
             clicked = Some(tile.clone());
         }
-        let help = match (tile, event) {
+        let help = match (tile, found.map(|o| o.event)) {
             (Tile::Gone, _) => "켜지자마자 꺼져서 이름을 알 수 없는 프로그램들이 쓴 CPU입니다.".into(),
             (Tile::Rest, _) => "조금씩 쓰는 것을 모두 더한 값입니다. 누르면 전체 목록이 나옵니다.".into(),
             (_, Some(e)) => format!("{} {shown}\n{} {}", tile.name(), ask::when(e), ask::what(e)),
@@ -279,6 +306,9 @@ fn draw(p: &Painter, rect: Rect, tile: &Tile, shown: &str, event: Option<&Event>
         }
         return;
     }
+    let name = tile.name();
+    // 좁은 조각에서는 낱말 가운데가 끊기지 않게 앞의 말을 뺀다.
+    let name = if w < 130.0 { name.strip_prefix("Windows ").unwrap_or(&name) } else { &name };
     let mut at = rect.min + vec2(12.0, 10.0);
     let mut width = w - 24.0;
     if w > 130.0 {
@@ -290,7 +320,7 @@ fn draw(p: &Painter, rect: Rect, tile: &Tile, shown: &str, event: Option<&Event>
         let size = font(15.0, Bold);
         let used = num(p, pos2(rect.right() - 12.0, rect.center().y), Side::Right, shown, size.clone(), ink);
         if width - used > 48.0 {
-            fit(p, pos2(at.x, rect.center().y), Side::Left, &tile.name(), size, ink, width - used - 8.0);
+            fit(p, pos2(at.x, rect.center().y), Side::Left, name, size, ink, width - used - 8.0);
         } else if w <= 130.0 && width - used > 20.0 {
             icon(p, pos2(at.x + 8.0, rect.center().y), 16.0, tile.icon(), ink);
         }
@@ -298,7 +328,7 @@ fn draw(p: &Painter, rect: Rect, tile: &Tile, shown: &str, event: Option<&Event>
     }
     let size = (w / 4.2).min(h / 2.9).clamp(18.0, 52.0);
     let lines = if h > size + 60.0 { 2 } else { 1 };
-    let mut y = at.y + wrap(p, at, &tile.name(), font(15.0, Bold), ink, width, lines) + 4.0;
+    let mut y = at.y + wrap(p, at, name, font(15.0, Bold), ink, width, lines) + 4.0;
     num(p, pos2(rect.left() + 12.0, y + size * 0.6), Side::Left, shown, font(size, Bold), ink);
     y += size * 1.2 + 4.0;
     if let Some(e) = event.filter(|_| h - (y - rect.top()) > 24.0) {

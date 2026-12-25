@@ -6,10 +6,10 @@ use moonlet::group::{Key, Kind};
 use moonlet::store::mb;
 
 use super::{Act, View, item, pct, say, side};
-use crate::feed::{Data, Open, Row};
+use crate::feed::{Data, Frame, Open, Row};
 use crate::icon::{Icon, icon};
 use crate::theme::*;
-use crate::unit::{Unit, groups};
+use crate::unit::{Unit, places};
 
 const CARD: f32 = 190.0;
 const NARROW: f32 = 250.0;
@@ -27,12 +27,13 @@ struct Card<'a> {
     rest: Option<i64>,
 }
 
-fn cards(rows: &[Row], now: i64) -> Vec<Card<'_>> {
+fn cards(frame: &Frame, now: i64) -> Vec<Card<'_>> {
     let mut out = Vec::new();
-    for g in groups(rows) {
+    for g in places(frame) {
+        let mut rows: Vec<&Row> = g.pieces.iter().map(|p| p.row).collect();
         if g.unit == Unit::Docker {
             // 도커 자체가 아니라 컨테이너마다 한 장이다.
-            for r in g.rows.into_iter().filter(|r| r.usage.key.kind == Kind::Docker) {
+            for r in rows.into_iter().filter(|r| r.usage.key.kind == Kind::Docker) {
                 let key = &r.usage.key;
                 out.push(Card {
                     open: Open::Item(key.clone()),
@@ -47,7 +48,7 @@ fn cards(rows: &[Row], now: i64) -> Vec<Card<'_>> {
             }
             continue;
         }
-        let dev: Vec<&&Row> = g.rows.iter().filter(|r| r.usage.key.kind == Kind::Dev).collect();
+        let dev: Vec<&&Row> = rows.iter().filter(|r| r.usage.key.kind == Kind::Dev).collect();
         if dev.is_empty() {
             continue;
         }
@@ -55,18 +56,17 @@ fn cards(rows: &[Row], now: i64) -> Vec<Card<'_>> {
         ports.sort_unstable();
         ports.dedup();
         let rest = dev.iter().map(|r| ask::resting(&r.more, now)).collect::<Option<Vec<_>>>();
-        let mut card = Card {
+        rows.sort_by_key(|r| std::cmp::Reverse(r.usage.mem));
+        out.push(Card {
             name: g.unit.name(),
             icon: g.unit.icon(),
             open: Open::Unit(g.unit),
             cpu: g.sum.cpu,
             mem: mb(g.sum.mem),
-            rows: g.rows,
+            rows,
             ports,
             rest: rest.and_then(|all| all.into_iter().min()),
-        };
-        card.rows.sort_by_key(|r| std::cmp::Reverse(r.usage.mem));
-        out.push(card);
+        });
     }
     out.sort_by(|a, b| b.mem.total_cmp(&a.mem));
     out
@@ -76,7 +76,7 @@ pub fn ui(ui: &mut Ui, rect: Rect, data: &Data, v: &mut View, act: &mut Option<A
     let Some((_, now, frame)) = &data.now else {
         return say(ui.painter(), rect, "값을 읽는 중입니다.");
     };
-    let mut all = cards(&frame.rows, *now);
+    let mut all = cards(frame, *now);
     // 값이 비슷한 카드가 2초마다 자리를 바꾸면 누를 수 없다.
     all.sort_by_key(|c| std::cmp::Reverse((c.mem / 100.0).round() as i64));
     let mut agents: Vec<&Row> = frame.rows.iter().filter(|r| r.usage.key.kind == Kind::Agent).collect();

@@ -7,15 +7,14 @@ use moonlet::detect;
 use moonlet::group::{Key, Kind, Usage};
 use moonlet::store::{Baseline, More, Range, What, mb};
 
-use super::{Act, By, Tab, View, item, pct};
-use crate::feed::{DETAIL, Data, Frame, Open, Row};
+use super::{Act, By, Tab, View, pct};
+use crate::feed::{Child, DETAIL, Data, Frame, Open, Row};
 use crate::icon::{Icon, icon};
 use crate::theme::*;
-use crate::unit::{self, Unit, groups};
+use crate::unit::{self, Piece, Unit};
 
-const WIDTH: f32 = 340.0;
+pub const WIDTH: f32 = 340.0;
 const BACKGROUND: Color32 = Color32::from_rgb(30, 32, 35);
-const FEW: usize = 12;
 
 /// 여러 세션이 한데 묶인 클로드와 Windows, 은행 보안 프로그램에는 끄는 단추를 두지 않는다.
 pub fn can_end(r: &Row) -> bool {
@@ -35,7 +34,7 @@ struct Part {
     extra: String,
     cpu: Option<f64>,
     mem: f64,
-    key: Option<Key>,
+    open: Option<Open>,
 }
 
 /// 옆에 보일 내용.
@@ -51,19 +50,67 @@ struct Look<'a> {
     parts: Vec<Part>,
     /// 도커가 알려 준 값이 아직 없을 때의 안내.
     note: &'static str,
-    /// 프로세스에 잡히지 않는 메모리가 섞여 지난 기록과 비교할 수 없다.
+    /// 묶음의 일부만 더했다. 지난 기록은 묶음마다 있어 비교할 수 없다.
     mixed: bool,
+    /// 한꺼번에 꺼도 무엇이 꺼지는지 알 수 있는가.
+    end: bool,
+    /// 이름과 값이 한 줄씩인 구성.
+    makeup: Vec<(String, String)>,
+}
+
+fn child(c: &Child) -> Part {
+    let mut extra = vec![c.id.pid.to_string()];
+    if !c.ports.is_empty() {
+        extra.push(ask::ports(&c.ports));
+    }
+    if c.gpu >= 1.0 || mb(c.vram) >= 100.0 {
+        extra.push(format!("GPU {} {}", pct(c.gpu), ask::gb(mb(c.vram))));
+    }
+    Part {
+        name: c.name.strip_suffix(".exe").unwrap_or(&c.name).to_owned(),
+        extra: extra.join(", "),
+        cpu: Some(c.cpu),
+        mem: mb(c.mem),
+        open: None,
+    }
+}
+
+/// 클로드가 쓰는 것을 앱, 세션, 세션이 켠 보조 프로그램으로 나눈다.
+fn makeup(pieces: &[Piece<'_>]) -> Vec<(String, String)> {
+    let (mut app, mut own, mut help) = (0, 0, 0);
+    let (mut sessions, mut helpers) = (0, 0);
+    for p in pieces {
+        match p.row.usage.key.kind {
+            Kind::Agent => {
+                for c in &p.procs {
+                    if c.name.eq_ignore_ascii_case("claude.exe") {
+                        (own, sessions) = (own + c.mem, sessions + 1);
+                    } else {
+                        (help, helpers) = (help + c.mem, helpers + 1);
+                    }
+                }
+            }
+            _ => app += p.sum.mem,
+        }
+    }
+    let all = [
+        ("데스크톱 앱".to_owned(), app),
+        (format!("세션 {sessions}개"), own),
+        (format!("세션이 켠 보조 프로그램 {helpers}개"), help),
+    ];
+    all.into_iter().filter(|(_, m)| *m > 0).map(|(name, m)| (name, ask::gb(mb(m)))).collect()
 }
 
 fn look<'a>(open: &Open, frame: &'a Frame, data: &Data) -> Look<'a> {
     let detail = data.past.detail.as_ref().filter(|(o, _)| o == open).map(|(_, d)| d);
+    let place = |key: &Key| if key.kind == Kind::App { String::new() } else { unit::short(&key.place).to_owned() };
     match open {
         Open::Item(key) => {
             let row = frame.rows.iter().find(|r| r.usage.key == *key);
             let mut look = Look {
                 icon: unit::icon(key),
                 name: unit::label(key).to_owned(),
-                place: if key.kind == Kind::App { String::new() } else { unit::short(&key.place).to_owned() },
+                place: place(key),
                 sum: row.map(|r| r.usage.clone()).unwrap_or_default(),
                 usual: row.and_then(|r| r.usual).map(|b| (b.cpu, b.mem)),
                 borrowed: row.and_then(|r| r.usual).is_some_and(|b| b.borrowed),
@@ -72,6 +119,8 @@ fn look<'a>(open: &Open, frame: &'a Frame, data: &Data) -> Look<'a> {
                 parts: Vec::new(),
                 note: "",
                 mixed: false,
+                end: true,
+                makeup: Vec::new(),
             };
             if key.kind == Kind::Docker {
                 match data.inside.as_deref().filter(|(k, _)| k == key) {
@@ -81,7 +130,7 @@ fn look<'a>(open: &Open, frame: &'a Frame, data: &Data) -> Look<'a> {
                             extra: String::new(),
                             cpu: None,
                             mem: mb(c.mem),
-                            key: None,
+                            open: None,
                         };
                         look.parts = all.iter().map(part).collect();
                     }
@@ -89,39 +138,79 @@ fn look<'a>(open: &Open, frame: &'a Frame, data: &Data) -> Look<'a> {
                     None => look.note = "컨테이너 안의 프로세스를 읽는 중입니다.",
                 }
             } else {
-                let part = |c: &crate::feed::Child| {
-                    let mut extra = vec![c.id.pid.to_string()];
-                    if !c.ports.is_empty() {
-                        extra.push(ask::ports(&c.ports));
-                    }
-                    if c.gpu >= 1.0 || mb(c.vram) >= 100.0 {
-                        extra.push(format!("GPU {} {}", pct(c.gpu), ask::gb(mb(c.vram))));
-                    }
-                    Part {
-                        name: c.name.strip_suffix(".exe").unwrap_or(&c.name).to_owned(),
-                        extra: extra.join(", "),
-                        cpu: Some(c.cpu),
-                        mem: mb(c.mem),
-                        key: None,
-                    }
-                };
-                look.parts = look.rows.iter().flat_map(|r| &r.procs).map(part).collect();
+                look.parts = look.rows.iter().flat_map(|r| &r.procs).map(child).collect();
             }
             look
         }
-        Open::Unit(u) => {
-            let group = groups(&frame.rows).into_iter().find(|g| g.unit == *u);
-            let (mut sum, rows) = group.map(|g| (g.sum, g.rows)).unwrap_or_default();
-            let part = |r: &&Row| Part {
-                name: unit::label(&r.usage.key).to_owned(),
-                extra: if r.usage.procs > 1 { format!("{}개", r.usage.procs) } else { String::new() },
-                cpu: Some(r.usage.cpu),
-                mem: mb(r.usage.mem),
-                key: Some(r.usage.key.clone()),
+        Open::Part(u, key) => {
+            let group = unit::find(frame, u);
+            let piece = group.and_then(|g| g.pieces.into_iter().find(|p| p.row.usage.key == *key));
+            Look {
+                icon: u.icon(),
+                name: u.name(),
+                place: match key.kind {
+                    Kind::App => String::new(),
+                    Kind::Agent => format!("클로드 세션 {}", place(key)),
+                    _ => format!("{} {}", unit::label(key), place(key)),
+                },
+                sum: piece.as_ref().map(|p| p.sum.clone()).unwrap_or_default(),
+                usual: None,
+                borrowed: false,
+                more: More::default(),
+                rows: piece.iter().map(|p| p.row).collect(),
+                parts: piece.iter().flat_map(|p| &p.procs).map(|c| child(c)).collect(),
+                note: "",
+                mixed: true,
+                end: false,
+                makeup: Vec::new(),
+            }
+        }
+        Open::Unit(Unit::Outside) => {
+            let part = |(name, mem): (&str, u64)| Part {
+                name: name.into(),
+                extra: String::new(),
+                cpu: None,
+                mem: mb(mem),
+                open: None,
             };
-            let mut parts: Vec<Part> = rows.iter().map(part).collect();
+            Look {
+                icon: Unit::Outside.icon(),
+                name: Unit::Outside.name(),
+                place: String::new(),
+                sum: Usage { mem: frame.outside(), ..Usage::default() },
+                usual: None,
+                borrowed: false,
+                more: More::default(),
+                rows: Vec::new(),
+                parts: frame.outside_parts().map(part).into(),
+                note: "",
+                mixed: true,
+                end: false,
+                makeup: Vec::new(),
+            }
+        }
+        Open::Unit(u) => {
+            let group = unit::find(frame, u);
+            let (sum, pieces) = group.map(|g| (g.sum, g.pieces)).unwrap_or_default();
+            let part = |p: &Piece<'_>| {
+                let (name, at) = p.label();
+                let mut extra = Vec::new();
+                if !at.is_empty() && !matches!(u, Unit::Place(_)) {
+                    extra.push(at.to_owned());
+                }
+                if p.sum.procs > 1 {
+                    extra.push(format!("{}개", p.sum.procs));
+                }
+                Part {
+                    name: name.to_owned(),
+                    extra: extra.join(", "),
+                    cpu: Some(p.sum.cpu),
+                    mem: mb(p.sum.mem),
+                    open: Some(p.open(u)),
+                }
+            };
             let mut more = More::default();
-            for r in &rows {
+            for r in pieces.iter().map(|p| p.row) {
                 // 앱이 여는 포트는 많고 뜻이 없어 묶음을 열어야 나온다.
                 if r.usage.key.kind == Kind::Dev {
                     more.ports.extend(&r.more.ports);
@@ -130,54 +219,55 @@ fn look<'a>(open: &Open, frame: &'a Frame, data: &Data) -> Look<'a> {
             }
             more.ports.sort_unstable();
             more.ports.dedup();
-            let mixed = *u == Unit::Windows;
-            if mixed {
-                let known: u64 = frame.rows.iter().map(|r| r.usage.mem).sum();
-                let left = frame.totals.mem_used.saturating_sub(known);
-                sum.mem += left;
-                parts.push(Part {
-                    name: "커널과 드라이버".into(),
-                    extra: String::new(),
-                    cpu: None,
-                    mem: mb(left),
-                    key: None,
-                });
-            }
+            let mixed = match u {
+                // 앱이 아닌 묶음의 지난 기록은 프로그램마다 나뉘어 있지 않다.
+                Unit::Program(_) => pieces.iter().any(|p| !p.whole || p.row.usage.key.kind != Kind::App),
+                _ => false,
+            };
+            let claude = pieces.iter().any(|p| p.row.usage.key.name == "claude") && !matches!(u, Unit::Place(_));
             Look {
                 icon: u.icon(),
                 name: u.name(),
                 place: String::new(),
                 sum,
-                usual: detail.and_then(|d| d.usual),
+                usual: detail.and_then(|d| d.usual).filter(|_| !mixed),
                 borrowed: false,
                 more,
-                rows,
-                parts,
+                rows: pieces.iter().map(|p| p.row).collect(),
+                parts: pieces.iter().map(part).collect(),
                 note: "",
                 mixed,
+                // 여러 worktree의 것이 섞여 있으면 하나씩 골라서 끄게 한다.
+                end: !mixed && !matches!(u, Unit::Server | Unit::Check | Unit::Tool),
+                makeup: if claude { makeup(&pieces) } else { Vec::new() },
             }
         }
     }
 }
 
-pub fn ui(ui: &mut Ui, window: Rect, data: &Data, v: &mut View, act: &mut Option<Act>) {
-    if !matches!(v.tab, Tab::Now | Tab::Dev | Tab::All) {
+/// 옆 칸이 보일 것인가.
+pub fn shown(data: &Data, v: &View) -> bool {
+    matches!(v.tab, Tab::Now | Tab::Dev | Tab::All) && v.open.is_some() && data.now.is_some()
+}
+
+/// `over`이면 다른 것을 덮고 있으므로 그림자를 그린다.
+pub fn ui(ui: &mut Ui, rect: Rect, over: bool, data: &Data, v: &mut View, act: &mut Option<Act>) {
+    if !shown(data, v) {
         return;
     }
     let (Some(open), Some((_, now, frame))) = (v.open.clone(), &data.now) else {
         return;
     };
     let look = look(&open, frame, data);
-    let rect = window.with_min_x(window.right() - WIDTH);
     // 뒤에 있는 것이 눌리지 않게 먼저 자리를 차지한다.
     ui.interact(rect, ui.scope_id().with("side"), Sense::click_and_drag());
     let p = ui.painter();
-    for i in 0..12 {
+    for i in 0..if over { 12 } else { 0 } {
         let x = rect.left() - i as f32 * 2.0;
         let shade = Color32::from_black_alpha(90 - i * 7);
         p.rect_filled(Rect::from_x_y_ranges(x - 2.0..=x, rect.y_range()), 0.0, shade);
     }
-    let round = eframe::egui::CornerRadius { ne: 14, se: 14, nw: 0, sw: 0 };
+    let round = eframe::egui::CornerRadius { ne: 0, se: 14, nw: 14, sw: 0 };
     p.rect_filled(rect, round, BACKGROUND);
     let inner = Rect::from_min_max(rect.min + vec2(20.0, 16.0), rect.max - vec2(20.0, 20.0));
 
@@ -214,7 +304,12 @@ pub fn ui(ui: &mut Ui, window: Rect, data: &Data, v: &mut View, act: &mut Option
     let mut child = ui.new_child(UiBuilder::new().max_rect(area));
     ScrollArea::vertical().id_salt("detail").auto_shrink(false).show(&mut child, |ui| {
         ui.set_width(area.width());
-        if look.rows.is_empty() {
+        if matches!(open, Open::Unit(Unit::Outside)) {
+            let s = "커널과 파일 캐시처럼 어느 프로그램의 것이라고 나눌 수 없는 메모리입니다.";
+            let h = wrap(ui.painter(), ui.cursor().min, s, font(14.0, Regular), DIM, ui.available_width(), 3);
+            ui.add_space(h + 10.0);
+            meter(ui, "메모리", mb(look.sum.mem), None, 200.0, false, MEM, ask::gb);
+        } else if look.rows.is_empty() {
             let rect = strip(ui, 40.0);
             let s = "지금은 실행 중이 아닙니다.";
             text(ui.painter(), rect.left_center(), Side::Left, s, font(15.0, Regular), DIM);
@@ -237,9 +332,9 @@ pub fn ui(ui: &mut Ui, window: Rect, data: &Data, v: &mut View, act: &mut Option
 fn meters(ui: &mut Ui, look: &Look<'_>) {
     let usual = look.usual.map(|(cpu, mem)| Baseline { cpu, mem, ..Default::default() });
     let odd = usual.as_ref().map(|b| detect::odd(&look.sum, b)).unwrap_or_default();
-    let mem = usual.filter(|_| !look.mixed).map(|b| b.mem.hi);
+    let mem = usual.map(|b| b.mem.hi);
     meter(ui, "CPU", look.sum.cpu, usual.map(|b| b.cpu.hi), 5.0, odd.contains(&What::Cpu), INK, pct);
-    let hot = odd.contains(&What::Memory) && !look.mixed;
+    let hot = odd.contains(&What::Memory);
     meter(ui, "메모리", mb(look.sum.mem), mem, 200.0, hot, MEM, ask::gb);
 }
 
@@ -294,7 +389,8 @@ fn facts(ui: &mut Ui, look: &Look<'_>, now: i64) {
     } else if look.borrowed {
         all.push(("평소", "다른 곳의 같은 작업 기준".into()));
     }
-    for (name, value) in all {
+    let makeup = look.makeup.iter().map(|(name, value)| (name.as_str(), value.clone()));
+    for (name, value) in makeup.chain(all) {
         let rect = strip(ui, 26.0);
         let w = text(ui.painter(), rect.left_center(), Side::Left, name, font(14.0, Regular), DIM);
         let f = font(14.0, Medium);
@@ -307,7 +403,7 @@ fn graph(ui: &mut Ui, open: &Open, look: &Look<'_>, data: &Data, by: By, now: i6
     let Some((_, d)) = data.past.detail.as_ref().filter(|(o, _)| o == open) else {
         return;
     };
-    if d.points.len() < 2 || look.mixed && by == By::Mem {
+    if d.points.len() < 2 || look.mixed {
         return;
     }
     let cpu = by == By::Cpu;
@@ -338,9 +434,15 @@ fn parts(ui: &mut Ui, open: &Open, look: &Look<'_>, by: By, v: &mut View) {
     let mut all: Vec<&Part> = look.parts.iter().collect();
     all.sort_by(|a, b| value(b).total_cmp(&value(a)));
     let most = all.first().map_or(1.0, |p| value(p)).max(1e-6);
-    for (i, part) in all.iter().take(FEW).enumerate() {
+    for part in all {
         let rect = strip(ui, 40.0);
-        let r = part.key.as_ref().map(|k| (k, press(ui, rect, &format!("{} 열기", k.title()))));
+        let r = part.open.as_ref().map(|o| {
+            let name = match o {
+                Open::Item(k) | Open::Part(_, k) => k.title(),
+                Open::Unit(u) => u.name(),
+            };
+            (o, press(ui, rect, &format!("{name} 열기")))
+        });
         let p = ui.painter();
         if r.as_ref().is_some_and(|(_, r)| r.hovered() || r.has_focus()) {
             p.rect_filled(rect.expand2(vec2(8.0, 1.0)), 8.0, SOFT);
@@ -357,25 +459,20 @@ fn parts(ui: &mut Ui, open: &Open, look: &Look<'_>, by: By, v: &mut View) {
         let line = vec2(((value(part) / most) as f32 * rect.width()).max(4.0), 8.0);
         let color = if cpu { INK } else { MEM };
         p.rect_filled(Rect::from_min_size(pos2(rect.left(), rect.top() + 25.0), line), 4.0, color);
-        if let Some((key, _)) = r.filter(|(_, r)| r.clicked()) {
+        if let Some((to, _)) = r.filter(|(_, r)| r.clicked()) {
             let from = match open {
                 Open::Unit(u) => Some(u.clone()),
-                Open::Item(_) => None,
+                _ => None,
             };
-            v.open(item(key));
+            v.open(Some(to.clone()));
             v.back = from;
-        }
-        if i + 1 == FEW && all.len() > FEW {
-            let rect = strip(ui, 26.0);
-            let s = format!("그 밖에 {}개", all.len() - FEW);
-            text(ui.painter(), rect.left_center(), Side::Left, &s, font(14.0, Regular), DIM);
         }
     }
 }
 
 /// 아래에 붙는 단추. 단추가 차지한 곳의 위쪽을 돌려준다.
 fn feet(ui: &mut Ui, inner: Rect, look: &Look<'_>, v: &mut View, act: &mut Option<Act>) -> f32 {
-    let rows: Vec<&Row> = look.rows.iter().copied().filter(|r| can_end(r)).collect();
+    let rows: Vec<&Row> = look.rows.iter().copied().filter(|r| look.end && can_end(r)).collect();
     let containers: Vec<String> = match v.open {
         Some(Open::Item(_)) => look.more.containers.clone(),
         _ => Vec::new(),
