@@ -324,6 +324,7 @@ pub fn ui(ui: &mut Ui, rect: Rect, over: bool, data: &Data, v: &mut View, act: &
         };
         // 컨테이너 안의 프로세스는 메모리만 안다.
         let by = if look.parts.iter().all(|p| p.cpu.is_none()) { By::Mem } else { by };
+        happened(ui, &open, &look, data, v);
         graph(ui, &open, &look, data, by, *now);
         parts(ui, &open, &look, by, v);
     });
@@ -397,6 +398,28 @@ fn facts(ui: &mut Ui, look: &Look<'_>, now: i64) {
         fit(ui.painter(), rect.right_center(), Side::Right, &value, f, INK, rect.width() - w - 12.0);
     }
     ui.add_space(12.0);
+}
+
+/// 지난 하루에 있었던 일. 누르면 그 기록을 연다.
+fn happened(ui: &mut Ui, open: &Open, look: &Look<'_>, data: &Data, v: &mut View) {
+    let detail = data.past.detail.as_ref().filter(|(o, _)| o == open && !look.mixed);
+    let Some((last, n)) = detail.and_then(|(_, d)| Some((d.events.first()?, d.events.len()))) else {
+        return;
+    };
+    let rect = strip(ui, 56.0);
+    let r = press(ui, rect, "평소와 달랐던 일 보기");
+    let p = ui.painter();
+    p.rect_filled(rect, 10.0, if r.hovered() || r.has_focus() { BAND } else { SOFT });
+    p.circle_filled(pos2(rect.left() + 16.0, rect.top() + 19.0), 4.0, HOT);
+    let (x, width) = (rect.left() + 28.0, rect.width() - 40.0);
+    let title = if n > 1 { format!("지난 하루 {n}번 평소와 달랐음") } else { super::past::said(last) };
+    fit(p, pos2(x, rect.top() + 19.0), Side::Left, &title, font(14.0, Bold), INK, width);
+    let when = if n > 1 { format!("{}, {}", super::past::said(last), ask::when(last)) } else { ask::when(last) };
+    fit(p, pos2(x, rect.top() + 38.0), Side::Left, &when, font(13.0, Regular), DIM, width);
+    if r.clicked() {
+        v.reveal(Some(Unit::of_event(last)));
+    }
+    ui.add_space(14.0);
 }
 
 fn graph(ui: &mut Ui, open: &Open, look: &Look<'_>, data: &Data, by: By, now: i64) {

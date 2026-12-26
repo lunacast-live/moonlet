@@ -497,6 +497,63 @@ fn 줄을_열어_둔_동안에는_순서가_바뀌지_않는다() {
 }
 
 #[test]
+fn 계속되는_일은_지금_탭에_남아_있고_누르면_기록이_열린다() {
+    let (mut data, seen) = (data(), RefCell::new(Seen::default()));
+    let t = moonlet::store::now();
+    let past = Arc::make_mut(&mut data.past);
+    // CPU를 거의 쓰지 않아 지도에는 나오지 않는다.
+    past.events.push(event(Some(key(Kind::App, "", "Lights")), What::Relaunched, t - 900, None));
+    let mut h = big(&data, &seen);
+    press(&mut h, "Lights: 계속 꺼졌다 켜짐");
+    assert_eq!((seen.borrow().view.tab, seen.borrow().view.period), (Tab::Past, Period::Last(DAY)));
+    assert_eq!(seen.borrow().view.lane, Some(Unit::App("Lights".into())));
+    // 자리 비운 동안의 일은 아직 보지 않은 채로 둔다.
+    assert_eq!(seen.borrow().settings.seen, 0);
+}
+
+#[test]
+fn 계속되는_일이_많아도_지도를_밀어내지_않는다() {
+    let (mut data, seen) = (data(), RefCell::new(Seen::default()));
+    let t = moonlet::store::now();
+    let many = (0..30).map(|i| event(Some(key(Kind::App, "", &format!("App{i}"))), What::Relaunched, t - 900, None));
+    Arc::make_mut(&mut data.past).events = many.collect();
+    let mut h = big(&data, &seen);
+    assert!(h.get_by_label("CPU").rect().top() < 170.0);
+    h.get_by_label_contains("그 밖에: ").click();
+    h.run();
+    assert_eq!((seen.borrow().view.tab, seen.borrow().view.lane.clone()), (Tab::Past, None));
+}
+
+#[test]
+fn 접힌_창에서_알린_것을_누르면_그_기록으로_간다() {
+    let data = data();
+    for (shape, _) in Shape::ALL {
+        let s = Settings { shape, ..Default::default() };
+        let went = RefCell::new(Vec::new());
+        let mut h = Harness::builder()
+            .with_size(vec2(1400.0, 400.0))
+            .allow_missing_glyphs()
+            .with_context_setup(crate::theme::install)
+            .build_ui(|ui| {
+                let (r, go) = widget::ui(ui, &data, &s);
+                assert!(go.is_none() || r.clicked());
+                went.borrow_mut().extend(go);
+            });
+        let names: Vec<String> = h
+            .get_all_by_label_contains("기록 보기")
+            .filter_map(|n| n.accesskit_node().label().map(|l| l.to_string()))
+            .collect();
+        for name in &names {
+            h.get_by_label(name).click();
+            h.run();
+        }
+        drop(h);
+        let cart = Unit::Place("shop/cart-0a1b2c".into());
+        assert_eq!(went.into_inner(), [widget::Go::Event(cart), widget::Go::Away], "{shape:?} {names:?}");
+    }
+}
+
+#[test]
 fn 접힌_창은_모양마다_누르면_펼쳐진다() {
     let data = data();
     for (shape, _) in Shape::ALL {
@@ -509,7 +566,7 @@ fn 접힌_창은_모양마다_누르면_펼쳐진다() {
             .build_ui(|ui| {
                 let size = widget::size(ui.painter(), &data, &s);
                 assert!(size.x >= 90.0 && size.y >= 40.0 && size.x < 1400.0, "{size}");
-                *clicked.borrow_mut() |= widget::ui(ui, &data, &s).clicked();
+                *clicked.borrow_mut() |= widget::ui(ui, &data, &s).0.clicked();
             });
         h.get_by_label_contains("크게 펼치기").click();
         h.run();

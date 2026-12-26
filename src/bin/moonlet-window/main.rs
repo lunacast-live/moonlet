@@ -27,9 +27,10 @@ use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuIt
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 use feed::{Feed, Want};
-use panel::{Act, View};
+use panel::{Act, Tab, View};
 use platform::Window;
 use settings::Settings;
+use widget::Go;
 
 /// 펼친 창의 처음 크기(배율을 곱하기 전).
 const BIG: [f32; 2] = [980.0, 860.0];
@@ -305,11 +306,16 @@ impl eframe::App for App {
             }
         } else {
             self.fit(ui, &data);
-            let r = widget::ui(ui, &data, &self.settings);
+            let (r, go) = widget::ui(ui, &data, &self.settings);
             if r.drag_started() {
                 ctx.send_viewport_cmd(ViewportCommand::StartDrag);
             } else if r.clicked() {
                 self.fold(&ctx, true);
+                match go {
+                    Some(Go::Event(unit)) => self.view.reveal(Some(unit)),
+                    Some(Go::Away) => self.view.go(Tab::Past, &data, &mut self.settings),
+                    None => {}
+                }
             }
         }
         let want = self.view.want(self.big, self.settings.seen);

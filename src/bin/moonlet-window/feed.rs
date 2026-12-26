@@ -170,6 +170,8 @@ pub struct Detail {
     pub points: Vec<Point>,
     /// 여러 묶음을 더한 값의 평소 범위. 묶음 하나를 열었으면 `Row::usual`을 쓴다.
     pub usual: Option<Normal>,
+    /// 지난 하루 동안 평소와 달랐던 일. 계속되는 것과 최근 것이 앞에 온다.
+    pub events: Vec<Event>,
 }
 
 /// 기록 파일에서 읽은 것.
@@ -444,7 +446,9 @@ impl Book {
                 None => (open.clone(), Instant::now(), together(store, open, &ids, t)?),
             };
             self.opened = Some((open.clone(), at, usual));
-            out.detail = Some((open.clone(), Detail { points: sums(store, &ids, t - DETAIL, 240)?, usual }));
+            let mut events = store.events(t - DAY, t)?;
+            events.retain(|e| e.item.as_ref().is_some_and(|k| open.has(k)));
+            out.detail = Some((open.clone(), Detail { points: sums(store, &ids, t - DETAIL, 240)?, usual, events }));
         }
         Ok(out)
     }

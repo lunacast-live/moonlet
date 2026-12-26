@@ -96,6 +96,8 @@ pub struct View {
     pub at: Option<i64>,
     /// 지난 일에서 고른 것.
     pub lane: Option<Unit>,
+    /// 고른 줄이 보이도록 한 번 스크롤한다.
+    aim: bool,
     pub open: Option<Open>,
     /// 열어 둔 묶음에서 돌아갈 단위.
     back: Option<Unit>,
@@ -122,6 +124,7 @@ impl Default for View {
             away: None,
             at: None,
             lane: None,
+            aim: false,
             open: None,
             back: None,
             confirm: false,
@@ -148,7 +151,17 @@ impl View {
         Want { big, past, at: self.at.filter(|_| past.is_some()), open: self.open.clone(), seen }
     }
 
-    fn go(&mut self, tab: Tab, data: &Data, s: &mut Settings) {
+    /// 지난 하루의 기록에서 그것의 일을 보인다. `None`이면 모두 보인다.
+    pub fn reveal(&mut self, unit: Option<Unit>) {
+        self.open(None);
+        self.tab = Tab::Past;
+        self.period = Period::Last(DAY);
+        self.at = None;
+        self.aim = unit.is_some();
+        self.lane = unit;
+    }
+
+    pub fn go(&mut self, tab: Tab, data: &Data, s: &mut Settings) {
         self.tab = tab;
         self.open(None);
         (self.at, self.lane) = (None, None);

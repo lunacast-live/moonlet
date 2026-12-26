@@ -51,7 +51,12 @@ fn more(e: &Event) -> String {
         (What::Growing, _) => format!("{}에서 {}까지", ask::gb(e.first), ask::gb(e.peak)),
         (What::Net | What::Io, _) => format!("최고 {}/s", ask::size(e.peak)),
         (What::Relaunched, _) => {
-            format!("{}, 1분에 약 {:.0}번", e.who.as_deref().unwrap_or("같은 프로그램"), e.peak)
+            let who = e.who.as_deref().unwrap_or("다른");
+            format!(
+                "{who} 프로그램을 켜는데, 켜지자마자 꺼져서 다시 켜기를 반복합니다. 1분에 많게는 {:.0}번입니다. \
+                 멈추려면 이 프로그램을 다시 시작하거나 업데이트해 보세요.",
+                e.peak
+            )
         }
         (What::PcCpu | What::PcMemory, _) => e.who.as_ref().map(|w| format!("많이 쓴 것: {w}")).unwrap_or_default(),
         _ => String::new(),
@@ -211,6 +216,9 @@ fn lane(ui: &mut Ui, l: &Lane<'_>, chart: &Chart, time: Rect, v: &mut View) {
     if on || r.hovered() || r.has_focus() {
         p.rect_filled(rect, 8.0, SOFT);
     }
+    if on && std::mem::take(&mut v.aim) {
+        ui.scroll_to_rect(rect, Some(Align::Center));
+    }
     let y = rect.center().y;
     icon(p, pos2(rect.left() + 14.0, y), 18.0, l.unit.icon(), DIM);
     fit(p, pos2(rect.left() + 34.0, y), Side::Left, &name, font(15.0, Medium), INK, NAMES - 44.0);
@@ -306,7 +314,7 @@ fn head(ui: &mut Ui, s: &str) {
 
 fn note(ui: &mut Ui, s: &str, color: Color32) {
     if !s.is_empty() {
-        let h = wrap(ui.painter(), ui.cursor().min, s, font(14.0, Regular), color, ui.available_width(), 4);
+        let h = wrap(ui.painter(), ui.cursor().min, s, font(14.0, Regular), color, ui.available_width(), 8);
         ui.add_space(h + 2.0);
     }
 }
@@ -330,10 +338,15 @@ fn bars(ui: &mut Ui, title: &str, all: &[(String, f64)], color: Color32, show: f
 fn happened(ui: &mut Ui, l: &Lane<'_>) {
     head(ui, &l.unit.name());
     let rect = strip(ui, 50.0);
-    let s = format!("{}번", l.events.len());
-    num(ui.painter(), rect.left_center(), Side::Left, &s, font(44.0, Bold), INK);
-    if l.secs >= 60 {
+    // 한 번 있었던 일은 횟수보다 얼마나 이어졌는지가 궁금하다.
+    let once = l.events.len() == 1 && l.secs >= 60;
+    let s = if once { ask::long(l.secs) } else { format!("{}번", l.events.len()) };
+    num(ui.painter(), rect.left_center(), Side::Left, &s, font(if once { 32.0 } else { 44.0 }, Bold), INK);
+    if !once && l.secs >= 60 {
         note(ui, &format!("합쳐서 {}", ask::long(l.secs)), INK);
+    }
+    if l.events.iter().any(|e| e.end.is_none()) {
+        note(ui, "지금도 계속됩니다.", INK);
     }
     let name = |e: &Event| e.item.as_ref().map(|k| unit::label(k).to_owned()).unwrap_or_default();
     let mut kinds: Vec<(String, What, Vec<&Event>)> = Vec::new();

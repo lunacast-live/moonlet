@@ -2,7 +2,9 @@
 
 use std::collections::HashMap;
 
-use eframe::egui::{Color32, CornerRadius, Painter, Rect, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2};
+use eframe::egui::{
+    Color32, CornerRadius, CursorIcon, Painter, Rect, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2,
+};
 use moonlet::ask;
 use moonlet::store::{Event, What, mb};
 
@@ -116,6 +118,7 @@ pub fn ui(ui: &mut Ui, rect: Rect, data: &Data, lens: Lens, v: &mut View) {
     let Some((_, t, frame)) = &data.now else {
         return say(ui.painter(), rect, "값을 읽는 중입니다.");
     };
+    let rect = rect.with_min_y(rect.top() + going(ui, rect, data, v));
     let top = rect.with_max_y(rect.top() + 90.0);
     for (cell, by) in cells(top, 2).zip([By::Cpu, By::Mem]) {
         big(ui, cell, frame, by, v);
@@ -137,6 +140,68 @@ pub fn ui(ui: &mut Ui, rect: Rect, data: &Data, lens: Lens, v: &mut View) {
     }
     let stage = Rect::from_min_max(top.left_bottom() + vec2(0.0, GAP), small.right_top() - vec2(0.0, GAP));
     map(ui, stage, data, frame, (v.by, lens, *t), v);
+}
+
+/// 평소와 다르게 계속되는 일. 적게 쓰는 프로그램의 일은 지도에 나오지 않으므로 따로 보인다. 차지한 높이를 돌려준다.
+fn going(ui: &mut Ui, rect: Rect, data: &Data, v: &mut View) -> f32 {
+    const HIGH: f32 = 36.0;
+    const SPACE: f32 = 8.0;
+    let events = &data.past.events;
+    if events.is_empty() {
+        return 0.0;
+    }
+    let (bold, plain) = (font(14.0, Bold), font(14.0, Regular));
+    let mut all: Vec<(String, String, Option<Unit>)> = events
+        .iter()
+        .map(|e| {
+            let unit = Unit::of_event(e);
+            (unit.name(), super::past::said(e), Some(unit))
+        })
+        .collect();
+    let width = |(name, said, _): &(String, String, Option<Unit>)| {
+        (wide(ui.painter(), name, &bold) + wide(ui.painter(), said, &plain) + 50.0).min(rect.width())
+    };
+    let lay = |all: &[(String, String, Option<Unit>)]| {
+        let mut at = rect.min;
+        let mut out = Vec::new();
+        for one in all {
+            let w = width(one);
+            if at.x > rect.left() && at.x + w > rect.right() {
+                at = pos2(rect.left(), at.y + HIGH + SPACE);
+            }
+            out.push(Rect::from_min_size(at, vec2(w, HIGH)));
+            at.x += w + SPACE;
+        }
+        out
+    };
+    // 두 줄을 넘으면 나머지는 「지난 일」에서 본다.
+    let mut cells = lay(&all);
+    let mut left = 0;
+    while cells.last().is_some_and(|c| c.top() > rect.top() + HIGH + SPACE + 1.0) {
+        all.truncate(events.len() - left - 1);
+        left += 1;
+        all.push(("그 밖에".into(), format!("{left}건"), None));
+        cells = lay(&all);
+    }
+    for (i, (cell, (name, said, unit))) in cells.iter().zip(&all).enumerate() {
+        let r = ui.interact(*cell, ui.scope_id().with(("going", i)), Sense::click());
+        r.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{name}: {said}")));
+        let p = ui.painter().with_clip_rect(*cell);
+        p.rect_filled(*cell, 10.0, if r.hovered() || r.has_focus() { LINE } else { SOFT });
+        let y = cell.center().y;
+        p.circle_filled(pos2(cell.left() + 16.0, y), 4.0, HOT);
+        let x = cell.left() + 28.0;
+        let x = x + fit(&p, pos2(x, y), Side::Left, name, bold.clone(), INK, cell.right() - 14.0 - x) + 8.0;
+        fit(&p, pos2(x, y), Side::Left, said, plain.clone(), INK, (cell.right() - 12.0 - x).max(0.0));
+        let r = r.on_hover_cursor(CursorIcon::PointingHand);
+        if r.clicked() {
+            v.reveal(unit.clone());
+        }
+        if unit.is_some() {
+            r.on_hover_text(format!("{}\n{}", ask::when(&events[i]), ask::what(&events[i])));
+        }
+    }
+    cells.last().map_or(0.0, |c| c.bottom() - rect.top() + GAP)
 }
 
 fn big(ui: &mut Ui, rect: Rect, frame: &Frame, by: By, v: &mut View) {
@@ -326,7 +391,7 @@ fn draw(p: &Painter, rect: Rect, tile: &Tile, shown: &str, event: Option<&Event>
         }
         return;
     }
-    let size = (w / 4.2).min(h / 2.9).clamp(18.0, 52.0);
+    let size = number(w, h);
     let lines = if h > size + 60.0 { 2 } else { 1 };
     let mut y = at.y + wrap(p, at, name, font(15.0, Bold), ink, width, lines) + 4.0;
     num(p, pos2(rect.left() + 12.0, y + size * 0.6), Side::Left, shown, font(size, Bold), ink);
@@ -334,6 +399,12 @@ fn draw(p: &Painter, rect: Rect, tile: &Tile, shown: &str, event: Option<&Event>
     if let Some(e) = event.filter(|_| h - (y - rect.top()) > 24.0) {
         wrap(p, pos2(rect.left() + 12.0, y), &super::past::said(e), font(14.0, Bold), ink, w - 24.0, 2);
     }
+}
+
+/// 조각에 쓰는 숫자의 크기. 몇 단계만 쓴다.
+/// egui는 글자 그림을 크기마다 따로 만들어 쌓으므로, 폭에 맞춰 조금씩 바꾸면 그래픽 메모리가 1GB까지 는다.
+fn number(w: f32, h: f32) -> f32 {
+    ((w / 4.2).min(h / 2.9) / 4.0).floor().clamp(5.0, 13.0) * 4.0
 }
 
 /// 많이 쓸수록 밝고 진하다.
@@ -442,6 +513,13 @@ mod tests {
             map.arrange(a + b);
             assert_eq!(names(&map)[0], first, "{a} {b}");
         }
+    }
+
+    #[test]
+    fn 조각의_숫자는_몇_가지_크기만_쓴다() {
+        let all: std::collections::HashSet<u32> =
+            (0..9000).map(|i| number(70.0 + (i % 97) as f32 * 9.3, 74.0 + i as f32 * 0.07) as u32).collect();
+        assert!(all.len() <= 9 && all.contains(&20) && all.contains(&52), "{all:?}");
     }
 
     #[test]

@@ -1,12 +1,15 @@
 //! 접힌 창. 일반, 가로, 세로 세 모양이 있다.
 
-use eframe::egui::{Color32, Painter, Rect, Response, Role, Sense, Stroke, Ui, Vec2, WidgetInfo, pos2, vec2};
+use eframe::egui::{
+    Color32, CursorIcon, Painter, Rect, Response, Role, Sense, Stroke, Ui, Vec2, WidgetInfo, pos2, vec2,
+};
 use moonlet::ask;
 use moonlet::store::{Event, What, mb};
 
 use crate::feed::{Data, Frame, Point, hour, mem_pct};
 use crate::settings::{Metric, Settings, Shape};
 use crate::theme::*;
+use crate::unit::Unit;
 
 /// 새 값이 이만큼 안 오면 멈춘 것으로 보여 준다.
 const STALE_SECS: u64 = 10;
@@ -21,8 +24,18 @@ struct Look {
     stale: bool,
 }
 
+/// 접힌 창에서 알린 것을 누르면 열 곳.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Go {
+    /// 그 일의 기록.
+    Event(Unit),
+    /// 자리 비운 동안의 일.
+    Away,
+}
+
 /// 지금 평소와 다른 것.
 struct Why {
+    unit: Unit,
     name: String,
     /// 어느 worktree나 저장소인가. 없으면 비어 있다.
     place: String,
@@ -77,6 +90,7 @@ fn reason(e: &Event, frame: Option<&Frame>) -> Why {
     let row = frame.and_then(|f| f.rows.iter().find(|r| Some(&r.usage.key) == e.item.as_ref()));
     if e.what == What::Space {
         return Why {
+            unit: Unit::of_event(e),
             name: format!("{} 드라이브", e.who.as_deref().unwrap_or("어느")),
             place: String::new(),
             now: format!("{:.1}GB", e.peak),
@@ -116,7 +130,7 @@ fn reason(e: &Event, frame: Option<&Frame>) -> Why {
         (_, Some(h)) => format!("{label}, 평소 {} 이하", show(h)),
         _ => format!("{label} 사용량이 높음"),
     };
-    Why { name, place, now: show(value), usual }
+    Why { unit: Unit::of_event(e), name, place, now: show(value), usual }
 }
 
 pub fn size(p: &Painter, data: &Data, s: &Settings) -> Vec2 {
@@ -138,8 +152,8 @@ pub fn size(p: &Painter, data: &Data, s: &Settings) -> Vec2 {
     }
 }
 
-/// 누르면 펼치고, 끌면 옮긴다.
-pub fn ui(ui: &mut Ui, data: &Data, s: &Settings) -> Response {
+/// 누르면 펼치고, 끌면 옮긴다. 알린 것을 눌렀으면 그것을 볼 곳도 돌려준다.
+pub fn ui(ui: &mut Ui, data: &Data, s: &Settings) -> (Response, Option<Go>) {
     let look = Look::new(data, s);
     let rect = ui.max_rect();
     let r = ui.interact(rect, ui.scope_id().with("widget"), Sense::click_and_drag());
@@ -148,15 +162,45 @@ pub fn ui(ui: &mut Ui, data: &Data, s: &Settings) -> Response {
     let p = ui.painter();
     let alpha = (f32::from(s.opacity) / 100.0 * 255.0).round() as u8;
     p.rect_filled(rect, 14.0, Color32::from_rgba_unmultiplied(BACK.r(), BACK.g(), BACK.b(), alpha));
+    let mut hits = Hits { ui, all: r, go: None };
     match s.shape {
-        Shape::Normal => normal(p, rect, &look),
-        Shape::Tall => tall(p, rect, &look),
-        Shape::Wide => across(p, rect, &look),
+        Shape::Normal => normal(p, rect, &look, &mut hits),
+        Shape::Tall => tall(p, rect, &look, &mut hits),
+        Shape::Wide => across(p, rect, &look, &mut hits),
     }
-    r
+    (hits.all, hits.go)
 }
 
-fn normal(p: &Painter, rect: Rect, look: &Look) {
+/// 알린 것마다 누를 수 있는 자리. 그 위에서 끌어도 창이 옮겨진다.
+struct Hits<'a> {
+    ui: &'a Ui,
+    all: Response,
+    go: Option<Go>,
+}
+
+impl Hits<'_> {
+    /// 글자를 쓰기 전에 부른다.
+    fn add(&mut self, rect: Rect, name: &str, go: Go) {
+        let r = self.ui.interact(rect, self.ui.scope_id().with(("go", name)), Sense::click_and_drag());
+        r.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{name} 기록 보기")));
+        let r = r.on_hover_cursor(CursorIcon::PointingHand);
+        if r.hovered() || r.has_focus() {
+            self.ui.painter().rect_filled(rect, 8.0, BAND);
+        }
+        if r.clicked() {
+            self.go = Some(go);
+        }
+        self.all = self.all.union(r);
+    }
+
+    fn note(&mut self, rect: Rect, note: &str) {
+        if note.contains("비운 동안") {
+            self.add(rect, note, Go::Away);
+        }
+    }
+}
+
+fn normal(p: &Painter, rect: Rect, look: &Look, hits: &mut Hits<'_>) {
     let (l, r) = (rect.left() + 16.0, rect.right() - 16.0);
     let mut y = rect.top() + 8.0;
     for (m, v) in &look.values {
@@ -173,6 +217,8 @@ fn normal(p: &Painter, rect: Rect, look: &Look) {
         p.hline(l..=r, y, Stroke::new(1.0, LINE));
         y += 5.0;
         for w in &look.why {
+            let row = Rect::from_x_y_ranges(l - 8.0..=r + 8.0, y..=y + w.height() - 2.0);
+            hits.add(row, &format!("{} {} {}", w.name, w.place, w.usual), Go::Event(w.unit.clone()));
             let used = num(p, pos2(r, y + 13.0), Side::Right, &w.now, font(14.0, Bold), HOT);
             fit(p, pos2(l, y + 13.0), Side::Left, &w.name, font(14.0, Medium), INK, r - l - used - 8.0);
             fit(p, pos2(l, y + 31.0), Side::Left, &w.usual, font(13.0, Regular), DIM, r - l);
@@ -183,6 +229,7 @@ fn normal(p: &Painter, rect: Rect, look: &Look) {
     if !look.notes.is_empty() {
         y += 3.0;
         for n in &look.notes {
+            hits.note(Rect::from_x_y_ranges(l - 8.0..=r + 8.0, y..=y + 22.0), n);
             fit(p, pos2(l, y + 11.0), Side::Left, n, font(13.0, Medium), INK, r - l);
             y += 22.0;
         }
@@ -198,7 +245,7 @@ fn tall_notes(look: &Look) -> Vec<String> {
     out
 }
 
-fn tall(p: &Painter, rect: Rect, look: &Look) {
+fn tall(p: &Painter, rect: Rect, look: &Look, hits: &mut Hits<'_>) {
     let x = rect.center().x;
     let mut y = rect.top() + 8.0;
     for (m, v) in &look.values {
@@ -208,6 +255,12 @@ fn tall(p: &Painter, rect: Rect, look: &Look) {
     }
     for n in tall_notes(look) {
         let color = if n == "평소와 다름" { HOT } else { INK };
+        let row = Rect::from_x_y_ranges(rect.left() + 4.0..=rect.right() - 4.0, y - 1.0..=y + 17.0);
+        match look.why.as_slice() {
+            // 여럿이면 「지금」 탭에서 고른다.
+            [w] if n == "평소와 다름" => hits.add(row, &n, Go::Event(w.unit.clone())),
+            _ => hits.note(row, &n),
+        }
         fit(p, pos2(x, y + 8.0), Side::Center, &n, font(12.0, Medium), color, rect.width() - 8.0);
         y += 18.0;
     }
@@ -236,7 +289,7 @@ fn short(name: &str) -> String {
     if name.chars().count() <= MAX { name.to_owned() } else { name.chars().take(MAX - 1).collect::<String>() + "…" }
 }
 
-fn across(p: &Painter, rect: Rect, look: &Look) {
+fn across(p: &Painter, rect: Rect, look: &Look, hits: &mut Hits<'_>) {
     let y = rect.center().y;
     let mut x = rect.left() + 6.0;
     for (m, v) in &look.values {
@@ -253,6 +306,14 @@ fn across(p: &Painter, rect: Rect, look: &Look) {
     }
     for (i, n) in wide_notes(look).iter().enumerate() {
         let color = if i < look.why.len() { HOT } else { INK };
+        let row = Rect::from_min_size(
+            pos2(x + 3.0, rect.top() + 6.0),
+            vec2(wide(p, n, &font(13.0, Medium)) + 14.0, rect.height() - 12.0),
+        );
+        match look.why.get(i) {
+            Some(w) => hits.add(row, n, Go::Event(w.unit.clone())),
+            None => hits.note(row, n),
+        }
         x += text(p, pos2(x + 10.0, y), Side::Left, n, font(13.0, Medium), color) + 20.0;
     }
 }
